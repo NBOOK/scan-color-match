@@ -340,6 +340,15 @@ def edit_reference_exclusion(mask: np.ndarray, points, kind: str, radius: int,
         cv2.fillPoly(delta, [vertices], 255)
     else:
         raise ValueError(f"Unknown exclusion edit: {kind}")
+    if transform is None:       # same coordinates: paint only the touched window
+        height, width = mask.shape
+        left, top = max(origin[0], 0), max(origin[1], 0)
+        right, bottom = min(origin[0] + size[0], width), min(origin[1] + size[1], height)
+        result = mask.copy()
+        if right > left and bottom > top:
+            part = delta[top - origin[1]:bottom - origin[1], left - origin[0]:right - origin[0]] > 0
+            result[top:bottom, left:right][part] = 0 if kind == "erase" else 255
+        return result
     translation = np.array([[1, 0, origin[0]], [0, 1, origin[1]], [0, 0, 1]], np.float64)
     to_reference = np.linalg.inv(transform) if transform is not None else np.eye(3)
     coverage = warp_exclusion(delta, to_reference @ translation,
