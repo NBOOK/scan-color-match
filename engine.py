@@ -1327,8 +1327,11 @@ def prepare_signature(project, scan: dict) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _prepared_path(directory: Path, scan_id: str) -> Path:
-    return Path(directory) / "cache" / "prepare" / f"{scan_id}.npz"
+PREPARED_KEPT = 6          # sample sets kept per scan: undoing a mask edit finds its old one
+
+
+def _prepared_path(directory: Path, scan_id: str, signature: str) -> Path:
+    return Path(directory) / "cache" / "prepare" / f"{scan_id}-{signature[:20]}.npz"
 
 
 def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: bool,
@@ -1373,18 +1376,25 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
     result = {"references": references, "shape": shape,
               "mismatch": np.logical_or.reduce(mismatches) if mismatches else None}
     if points:
-        path = _prepared_path(directory, scan["id"])
+        path = _prepared_path(directory, scan["id"], signature)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.stem + "-tmp.npz")
         np.savez(temporary, signature=np.array(signature), shape=np.array(shape),
                  points=np.unique(np.concatenate(points)).astype(np.int32))
         replace_file(temporary, path)
+        older = sorted(path.parent.glob(f"{scan['id']}-*.npz"), key=lambda item: item.stat().st_mtime,
+                       reverse=True)
+        for stale in older[PREPARED_KEPT:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
     return result
 
 
 def load_prepared_points(directory: Path, scan_id: str, signature: str):
     """(shape, flat positions) of the saved sample points, if they match ``signature``."""
-    path = _prepared_path(directory, scan_id)
+    path = _prepared_path(directory, scan_id, signature)
     if not path.exists():
         return None
     try:

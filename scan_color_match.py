@@ -4526,6 +4526,16 @@ class MainWindow(QMainWindow):
         if not self.project or not scan or not scan["refs"] or not scan["path"]:
             return
         detect = self._scan_needs_detection(scan) if detect is None else detect
+        if not detect:
+            # Same inputs as a set of samples already picked (e.g. a mask edit that was undone,
+            # or one that left the mask as it was): nothing to pick again.
+            signature = self._safe_prepare_signature(scan)
+            if signature and engine.load_prepared_points(self.project.directory, scan["id"],
+                                                         signature) is not None:
+                if self._prepare_active == scan["id"]:
+                    self._prepare_cancels[scan["id"]].set()     # its inputs are stale now
+                self._prepare_queue = [entry for entry in self._prepare_queue if entry[0] != scan["id"]]
+                return
         for entry in self._prepare_queue:
             if entry[0] == scan["id"]:
                 entry[1] = entry[1] or detect
