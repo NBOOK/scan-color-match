@@ -486,44 +486,50 @@ def _balanced_samples(sample_groups):
     return np.concatenate(sources), np.concatenate(targets), np.concatenate(tiles)
 
 
-PERCEPTUAL_SAMPLES = 12000
-DENSITY_LEVELS = 16          # colour cells per RGB axis used to measure how common a colour is
-DENSITY_MAX_RATIO = 8.0      # the rarest colours count at most this many times more than the commonest
-DENSITY_WEIGHTING = True
+COLOR_CELLS = 16             # colour cells per RGB axis that stratified sampling balances
 
 
-def _density_weights(source: np.ndarray) -> np.ndarray | None:
-    """Per-pair weights (mean 1) that stop the commonest colours from deciding the fit.
+def _stratified_choice(colors: np.ndarray, count: int, rng) -> np.ndarray:
+    """Indexes of ``count`` pixels whose colours cover the gamut more evenly than area does.
 
     Pages are often mostly paper or one flat colour; sampled by area, nearly every pair
-    would be that colour and the rest of the gamut would barely count. Each pair is
-    weighted by 1 / sqrt(pairs sharing its colour cell), so area still matters but less,
-    and capped so that rare, noisy colours can not dominate either.
+    would be that colour and the rest of the gamut would barely count. Each colour cell
+    gets a quota proportional to the square root of its pixel count (so area still
+    matters, less), at most all of its pixels; the pixels inside a cell are random.
     """
-    if not DENSITY_WEIGHTING or len(source) < 100:
-        return None
-    cells = np.clip(np.round(np.clip(source, 0, 1) * (DENSITY_LEVELS - 1)), 0, DENSITY_LEVELS - 1)
-    key = ((cells[:, 0] * DENSITY_LEVELS + cells[:, 1]) * DENSITY_LEVELS + cells[:, 2]).astype(np.int64)
-    _, inverse, counts = np.unique(key, return_inverse=True, return_counts=True)
-    weight = np.clip(np.sqrt(counts.max() / counts[inverse]), 1.0, DENSITY_MAX_RATIO)
-    return weight / weight.mean()
+    total = len(colors)
+    if total <= count:
+        return np.arange(total)
+    cells = np.clip(np.round(np.clip(colors, 0, 1) * (COLOR_CELLS - 1)), 0, COLOR_CELLS - 1)
+    key = ((cells[:, 0] * COLOR_CELLS + cells[:, 1]) * COLOR_CELLS + cells[:, 2]).astype(np.int64)
+    _, inverse, sizes = np.unique(key, return_inverse=True, return_counts=True)
+    share = np.sqrt(sizes)
+    low, high = 0.0, float(sizes.max())
+    for _ in range(50):                       # scale at which the capped quotas add up to count
+        scale = (low + high) / 2
+        if np.minimum(sizes, scale * share).sum() < count:
+            low = scale
+        else:
+            high = scale
+    wanted = np.minimum(sizes, low * share)
+    quota = np.floor(wanted).astype(np.int64)
+    spare = np.flatnonzero(quota < sizes)
+    extra = min(count - int(quota.sum()), len(spare))
+    if extra > 0:                             # hand the rounding remainder to the largest fractions
+        quota[spare[np.argsort(quota[spare] - wanted[spare])[:extra]]] += 1
+    order = rng.permutation(total)
+    by_cell = np.argsort(inverse[order], kind="stable")
+    cell_of = inverse[order][by_cell]
+    first = np.cumsum(sizes) - sizes
+    rank = np.arange(total) - first[cell_of]
+    return np.sort(order[by_cell][rank < quota[cell_of]])
 
 
 def _fit_pairs(ms, source, target, perceptual=False):
-    """Fit one polynomial LUT, to RGB error or (perceptual) to mean ΔE76.
-
-    The perceptual optimizer is iterative; 12k pairs pin 60 coefficients down just as
-    well as 30k and keep it a few times faster.
-    """
-    weight = _density_weights(source)
+    """Fit one polynomial LUT, to RGB error or (perceptual) to mean ΔE76, on every pair."""
     if not perceptual:
-        return ms.fit_mapping(source, target, weight)
-    if len(source) > PERCEPTUAL_SAMPLES:
-        chosen = np.random.default_rng(5021).choice(len(source), PERCEPTUAL_SAMPLES, replace=False)
-        source, target = source[chosen], target[chosen]
-        if weight is not None:
-            weight = weight[chosen] / weight[chosen].mean()
-    return ms.fit_perceptual_mapping(source, target, base_weight=weight)
+        return ms.fit_mapping(source, target)
+    return ms.fit_perceptual_mapping(source, target)
 
 
 def _fit_balanced(ms, sample_groups, perceptual=False):
@@ -1205,7 +1211,8 @@ def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
             del ref_rgb, ref_alpha
             indexes = np.flatnonzero(work["candidate"])
             rng = np.random.default_rng(int(ref["id"][:8], 16))
-            indexes = rng.choice(indexes, min(30000, len(indexes)), replace=False)
+            indexes = indexes[_stratified_choice(
+                work["scan"].reshape(-1, 3)[indexes], 30000, rng)]
             target = work["reference"].reshape(-1, 3)[indexes]
             work_width = work["scan"].shape[1]
             tiles = (indexes // work_width // 64) * math.ceil(work_width / 64) + (indexes % work_width // 64)
