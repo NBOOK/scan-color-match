@@ -199,22 +199,26 @@ def load_scan_exclusion(directory: Path, scan: dict) -> np.ndarray | None:
     mask never restricts sampling.
     """
     mask = load_scan_mask(directory, scan)
-    if mask is None or scan.get("mask_mode", "exclude") == "exclude":
+    if mask is not None and scan.get("mask_mode", "exclude") == "include":
+        mask = np.where(mask > 0, 0, 255).astype(np.uint8)
+    # The detected layer (content the reference lacks) is excluded in either mode.
+    auto = load_scan_mask(directory, scan, "auto_mask") if scan.get("auto_use", True) else None
+    if auto is None:
         return mask
-    return np.where(mask > 0, 0, 255).astype(np.uint8)
+    return auto if mask is None else np.maximum(mask, auto)
 
 
-def load_scan_mask(directory: Path, scan: dict) -> np.ndarray | None:
-    """Read and validate the painted scan-side asset (white = painted)."""
-    if not scan.get("exclude_mask"):
+def load_scan_mask(directory: Path, scan: dict, key: str = "exclude_mask") -> np.ndarray | None:
+    """Read and validate a painted scan-side asset (white = painted): the mask or the auto layer."""
+    if not scan.get(key):
         return None
-    path = (Path(directory) / scan["exclude_mask"]).resolve()
+    path = (Path(directory) / scan[key]).resolve()
     if not path.is_relative_to(Path(directory).resolve()):
         raise ValueError("Scan exclusion mask must be inside the project")
     try:
         contents = path.read_bytes()
-        if (scan.get("exclude_mask_digest") and
-                hashlib.sha256(contents).hexdigest() != scan["exclude_mask_digest"]):
+        if (scan.get(key + "_digest") and
+                hashlib.sha256(contents).hexdigest() != scan[key + "_digest"]):
             raise ValueError("Scan exclusion mask content changed")
         with Image.open(path) as source:
             if source.format != "PNG" or source.mode not in {"L", "1"}:
@@ -1293,7 +1297,8 @@ def prepare_signature(project, scan: dict) -> str:
         except OSError:
             entry["align"] = None
         refs.append(entry)
-    payload = {"path": scan["path"], "mask": project.scan_exclusion_signature(scan), "refs": refs}
+    payload = {"path": scan["path"], "mask": project.scan_exclusion_signature(scan),
+               "auto": project.scan_auto_signature(scan), "refs": refs}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -1366,19 +1371,10 @@ def load_prepared_points(directory: Path, scan_id: str, signature: str):
         return None
 
 
-def merge_auto_mask(existing, mode: str, mismatch: np.ndarray, size: tuple[int, int]):
-    """Fold detected different content into a scan's painted mask: ``(mask, mode)``.
-
-    Exclude mode adds it as painted pixels; include mode cuts it out of the painted
-    area. Without a painted mask there is nothing to cut from, so it becomes an
-    exclusion mask. ``size`` is the scan's (width, height).
-    """
+def auto_mask_layer(mismatch: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """The detected different content as a scan-sized mask (``size`` is the scan's width, height)."""
     detected = cv2.resize(mismatch.astype(np.uint8) * 255, size, interpolation=cv2.INTER_LINEAR) > 127
-    if existing is None or not np.any(existing):
-        return np.where(detected, 255, 0).astype(np.uint8), "exclude"
-    painted = existing > 0
-    merged = painted & ~detected if mode == "include" else painted | detected
-    return np.where(merged, 255, 0).astype(np.uint8), mode
+    return np.where(detected, 255, 0).astype(np.uint8)
 
 
 def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None, detect=True):
