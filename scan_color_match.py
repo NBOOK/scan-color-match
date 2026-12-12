@@ -3030,6 +3030,8 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.progress_bar)
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.status.setFixedHeight(2 * self.status.fontMetrics().lineSpacing() + 4)
         left_layout.addWidget(self.status)
         left_layout.addWidget(_separator())
         export_row = QHBoxLayout()
