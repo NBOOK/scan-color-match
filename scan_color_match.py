@@ -2814,6 +2814,7 @@ class MainWindow(QMainWindow):
         self._prepare_active = None
         self._prepare_cancels = {}
         self._prepare_failed = {}         # scan id -> signature of the inputs that failed
+        self._prepared_basis = {}         # scan id -> (inputs but masks, merged mask, signature) sampled
         self._prepare_soon = set()
         self._run_after_prepare = False
         self._prepare_timer = QTimer(self)
@@ -4536,6 +4537,16 @@ class MainWindow(QMainWindow):
                     self._prepare_cancels[scan["id"]].set()     # its inputs are stale now
                 self._prepare_queue = [entry for entry in self._prepare_queue if entry[0] != scan["id"]]
                 return
+            # The drawn mask and the detected areas together (what is actually left out) are the
+            # same as when these samples were picked: reuse them.
+            basis, now = self._prepared_basis.get(scan["id"]), self._effective_basis(scan)
+            if (signature and basis and now and basis[:2] == now
+                    and engine.alias_prepared_points(self.project.directory, scan["id"], basis[2], signature)):
+                self._prepared_basis[scan["id"]] = (*now, signature)
+                if self._prepare_active == scan["id"]:
+                    self._prepare_cancels[scan["id"]].set()
+                self._prepare_queue = [entry for entry in self._prepare_queue if entry[0] != scan["id"]]
+                return
         for entry in self._prepare_queue:
             if entry[0] == scan["id"]:
                 entry[1] = entry[1] or detect
@@ -4545,6 +4556,20 @@ class MainWindow(QMainWindow):
         if self._prepare_active == scan["id"]:
             self._prepare_cancels[scan["id"]].set()     # its inputs changed: start over
         self._prepare_next()
+
+    def _effective_basis(self, scan):
+        """(everything but the masks, the merged drawn + detected mask) of the scan being viewed,
+        or None when that cannot be told (not the shown scan, not aligned, several references)."""
+        ref = self._current_ref()
+        if (scan is not self._current_scan() or ref is None or self._reference_transform is None
+                or len([item for item in scan["refs"] if item.get("enabled", True)]) != 1):
+            return None
+        try:
+            rest = engine.prepare_signature(self.project, scan, masks=False)
+            merged = hashlib.sha1(self._combined_preview(scan, ref).tobytes()).hexdigest()
+        except Exception:
+            return None
+        return rest, merged
 
     def _queue_prepare_soon(self, scan):
         self._prepare_soon.add(scan["id"])
@@ -4622,6 +4647,9 @@ class MainWindow(QMainWindow):
             self.status.setText(f"Could not prepare {Path(scan['path']).name}: {errors}")
             return
         self._prepare_failed.pop(scan_id, None)
+        basis = self._effective_basis(scan)
+        if basis:
+            self._prepared_basis[scan_id] = (*basis, signature)
         if detect:
             scan["auto_masked"] = True
             try:
