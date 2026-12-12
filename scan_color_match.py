@@ -236,6 +236,77 @@ def _save_mask_snapshots(snapshots):
                 temporary.unlink()
 
 
+SEGMENT_STYLE = ("QPushButton {{ border: 1px solid #b8c0c9; background: #f7f8fa; padding: 4px 6px;"
+                 " color: #1f2933; {extra} }}"
+                 "QPushButton:hover {{ background: #eaf1f8; }}"
+                 "QPushButton:checked {{ background: #cfe4fa; border-color: #5b9bd5; color: #0b3d6b; }}"
+                 "QPushButton:disabled {{ color: #9aa5b1; }}")
+
+
+def _segmented(buttons):
+    """Checkable buttons side by side as one control, sharing the width equally."""
+    box = QWidget()
+    layout = QHBoxLayout(box)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    for index, button in enumerate(buttons):
+        button.setCheckable(True)
+        button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        extra = "margin-left: -1px;" if index else ""
+        if index == 0:
+            extra += "border-top-left-radius: 4px; border-bottom-left-radius: 4px;"
+        if index == len(buttons) - 1:
+            extra += "border-top-right-radius: 4px; border-bottom-right-radius: 4px;"
+        button.setStyleSheet(SEGMENT_STYLE.format(extra=extra))
+        layout.addWidget(button)
+    return box
+
+
+class SegmentedNumber(QWidget):
+    """A small whole number picked from side-by-side buttons (QSpinBox-like interface)."""
+    valueChanged = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons = {}
+        self._value = 1
+        self._group.idToggled.connect(self._toggled)
+
+    def setRange(self, low, high):
+        for button in self._buttons.values():
+            self._group.removeButton(button)
+            button.deleteLater()
+        self._buttons = {number: QPushButton(str(number)) for number in range(low, high + 1)}
+        for number, button in self._buttons.items():
+            self._group.addButton(button, number)
+        while self._layout.count():
+            self._layout.takeAt(0)
+        self._layout.addWidget(_segmented(list(self._buttons.values())))
+        self.setValue(min(max(self._value, low), high))
+
+    def value(self):
+        return self._value
+
+    def setValue(self, value):
+        button = self._buttons.get(int(value))
+        if button is not None and not button.isChecked():
+            button.setChecked(True)
+
+    def setToolTip(self, text):
+        super().setToolTip(text)
+        for button in self._buttons.values():
+            button.setToolTip(text)
+
+    def _toggled(self, number, checked):
+        if checked and number != self._value:
+            self._value = number
+            self.valueChanged.emit(number)
+
+
 def _separator() -> QFrame:
     """A thin horizontal rule between regions of a side panel."""
     line = QFrame()
@@ -2875,29 +2946,36 @@ class MainWindow(QMainWindow):
                     "RGB: fits the RGB error. Fastest, slightly less accurate.")
         fit_label = QLabel("Fit target")
         fit_label.setToolTip(fit_help)
-        self.fit_de76 = QRadioButton("ΔE76")
+        self.fit_de76 = QPushButton("ΔE76")
         self.fit_de76.setToolTip(fit_help)
-        self.fit_rgb = QRadioButton("RGB")
+        self.fit_rgb = QPushButton("RGB")
         self.fit_rgb.setToolTip(fit_help)
         self.fit_group = QButtonGroup(self)
         self.fit_group.addButton(self.fit_de76)
         self.fit_group.addButton(self.fit_rgb)
+        fit_box = _segmented([self.fit_de76, self.fit_rgb])
         self.fit_de76.setChecked(True)
         self.fit_de76.toggled.connect(self._fit_settings_changed)
         auto_label = QLabel("Auto mask")
         auto_label.setToolTip("Look for content the scan has and the reference lacks (balloons, "
                               "titles, logos) by itself, for every scan")
-        self.auto_mask_check = QCheckBox("Compute")
-        self.auto_mask_check.setToolTip(
-            "Look for content the scan has and the reference lacks (balloons, titles, logos) by "
-            "itself, for every scan. Off: nothing is detected; alignment and sampling still run")
+        auto_tip = ("Look for content the scan has and the reference lacks (balloons, titles, logos) "
+                    "by itself, for every scan. Off: nothing is detected; alignment and sampling "
+                    "still run")
+        self.auto_mask_check = QPushButton("Compute")     # the "on" side: checked == compute
+        self.auto_mask_off = QPushButton("Do not compute")
+        self.auto_mask_check.setToolTip(auto_tip)
+        self.auto_mask_off.setToolTip(auto_tip)
+        self.auto_mask_group = QButtonGroup(self)
+        self.auto_mask_group.addButton(self.auto_mask_check)
+        self.auto_mask_group.addButton(self.auto_mask_off)
+        auto_box = _segmented([self.auto_mask_check, self.auto_mask_off])
         self.auto_mask_check.setChecked(True)
         self.auto_mask_check.toggled.connect(self._auto_mask_toggled)
         settings.addWidget(auto_label, 0, 0)
-        settings.addWidget(self.auto_mask_check, 0, 1, 1, 2)
+        settings.addWidget(auto_box, 0, 1)
         settings.addWidget(fit_label, 1, 0)
-        settings.addWidget(self.fit_de76, 1, 1)
-        settings.addWidget(self.fit_rgb, 1, 2)
+        settings.addWidget(fit_box, 1, 1)
         passes_help = ("Global passes for scans with their own LUT: each pass corrects what the "
                        "previous one left. Every further pass gains less, costs a few seconds per "
                        "scan, and fits misalignment and noise in the reference more closely "
@@ -2906,16 +2984,14 @@ class MainWindow(QMainWindow):
                        "you can change it afterwards.")
         passes_label = QLabel("Passes")
         passes_label.setToolTip(passes_help)
-        self.passes_box = QSpinBox()
+        self.passes_box = SegmentedNumber()
         self.passes_box.setRange(1, engine.MAX_PASSES)
         self.passes_box.setValue(engine.DEFAULT_PASSES)
         self.passes_box.setToolTip(passes_help)
         self.passes_box.valueChanged.connect(self._fit_settings_changed)
         settings.addWidget(passes_label, 2, 0)
-        self.passes_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        settings.addWidget(self.passes_box, 2, 1, 1, 2)
+        settings.addWidget(self.passes_box, 2, 1)
         settings.setColumnStretch(1, 1)
-        settings.setColumnStretch(2, 1)
         left_layout.addLayout(settings)
         left_layout.addWidget(_separator())
         # One large button: Run Color Match, and Cancel while any task runs.
@@ -4568,7 +4644,8 @@ class MainWindow(QMainWindow):
         metric, passes = engine.fit_settings(self.project.data if self.project else {})
         (self.fit_de76 if metric == "de76" else self.fit_rgb).setChecked(True)
         self.passes_box.setValue(passes)
-        self.auto_mask_check.setChecked(bool(self.project.data.get("auto_mask", True)) if self.project else True)
+        (self.auto_mask_check if (not self.project or self.project.data.get("auto_mask", True))
+         else self.auto_mask_off).setChecked(True)
         self.project_label.setText(self.project.directory.name if self.project else "No project")
         self.project_label.setToolTip(str(self.project.directory) if self.project else "")
         scroll = self.scan_list.verticalScrollBar()
