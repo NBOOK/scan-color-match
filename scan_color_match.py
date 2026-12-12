@@ -1445,6 +1445,7 @@ class ImageView(QGraphicsView):
         self._syncing = False
         self._middle_pan_at = None
         self._pan_dragging = False
+        self.hardness_adjustable = True     # sampling masks are hard-edged: no hardness
         self._brush_adjust_start = None
         self._brush_adjust_scene = None
         self._brush_adjust_local = None
@@ -2402,7 +2403,7 @@ class ImageView(QGraphicsView):
                 self._brush_adjust_radius = max(low, min(high, self._brush_adjust_radius
                                                          + offset.x() / BRUSH_RADIUS_DRAG_PIXELS))
                 self.set_brush_radius(round(self._brush_adjust_radius))
-            else:
+            elif self.hardness_adjustable:
                 self._brush_adjust_hardness = max(0.0, min(100.0, self._brush_adjust_hardness
                                                            - offset.y() / BRUSH_HARDNESS_DRAG_PIXELS))
                 self.set_brush_hardness(round(self._brush_adjust_hardness))
@@ -3083,6 +3084,7 @@ class MainWindow(QMainWindow):
         self.reference_view.stroke.connect(self._exclusion_stroke)
         self.reference_view.polygonSelected.connect(lambda points, *_: self._edit_exclusion(points, "polygon"))
         self.reference_view.rectangleSelected.connect(lambda points: self._edit_exclusion(points, "rectangle"))
+        self.reference_view.hardness_adjustable = False
         self.reference_view.brushAdjusted.connect(lambda diameter, _: self.exclusion_diameter.setValue(diameter))
         self.result_view.viewChanged.connect(self.reference_view.sync_view)
         self.result_view.refitted.connect(self._result_refitted)
@@ -4018,11 +4020,13 @@ class MainWindow(QMainWindow):
                 finally:
                     self._exclusion_driving = False
             self._scan_view_driven = True
+            view.hardness_adjustable = False
             radius = max(1, round(self.exclusion_diameter.value() / 2))
             view.set_brush_radius(radius)
             view.set_brush_hardness(100)
         elif self._scan_view_driven:
             self._scan_view_driven = False
+            view.hardness_adjustable = True
             view.live_stroke = self._live_stroke
             view.cancel_current_action()
             view.clear_exclusion_overlay()
