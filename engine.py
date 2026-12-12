@@ -1381,7 +1381,7 @@ def merge_auto_mask(existing, mode: str, mismatch: np.ndarray, size: tuple[int, 
     return np.where(merged, 255, 0).astype(np.uint8), mode
 
 
-def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
+def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None, detect=True):
     """Align references (reusing an unchanged earlier alignment) and save working data."""
     _check_cancel(cancel)
     reference_report = {}
@@ -1415,7 +1415,7 @@ def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
             work = _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
                                  load_reference_exclusion(run_dir.parents[2], ref),
                                  load_scan_exclusion(run_dir.parents[2], scan),
-                                 detect=not scan.get("auto_masked"))
+                                 detect=detect and not scan.get("auto_masked"))
             del ref_rgb, ref_alpha
             indexes = np.flatnonzero(work["candidate"])
             rng = np.random.default_rng(int(ref["id"][:8], 16))
@@ -1690,7 +1690,8 @@ def _run_project_parallel(data: dict, directory: Path, cancel: threading.Event, 
             counter["done"] += 1
             tracker.set(("align", scan["id"]), .2 + .8 * counter["done"] / enabled,
                         f"Aligned a reference of {Path(scan['path']).name}")
-        return _align_scan(ms, scan, run_dir, cancel, previous, ref_done)
+        return _align_scan(ms, scan, run_dir, cancel, previous, ref_done,
+                           detect=bool(data.get("auto_mask", True)))
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scan-align") as pool:
         futures = {pool.submit(memory_gate.run, weights[scan["id"]], align_job, scan): scan

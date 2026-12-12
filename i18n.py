@@ -121,6 +121,9 @@ ZH = {
     "Clear Mask": "清除遮罩",
     "Show mask": "显示遮罩",
     "Show sample points": "显示采样点",
+    "Auto mask": "自动遮罩",
+    "Mark content the scan has and the reference lacks (balloons, titles, logos) in the scan's mask by itself. Off: masks are only what you paint":
+        "自动把扫图上有而参考图上没有的内容（气泡、标题、logo）标进扫图遮罩。关闭后遮罩只有你自己画的部分",
     "Mark the pixels the LUT is fitted on, in both previews": "在两个预览里标出用于拟合 LUT 的像素",
     "Re-detect different content": "重新检测不一致区域",
     "Preparing scans first (aligning, finding different content); the run starts when they are ready":
