@@ -4399,20 +4399,17 @@ class MainWindow(QMainWindow):
                     self._passive_cache = (key, None)
             passive = self._passive_cache[1]
         self.result_view.set_passive_mask(passive, self._mask_overlay_color(ref), visible)
-        # The reference preview shows its own mask; the detected areas are added to it.
-        detected = None
+        # With detected areas the reference preview shows the same single combined mask as the
+        # scan (one layer, so strokes compose into it and nothing is tinted twice); otherwise
+        # it keeps showing its own mask.
+        self.reference_view.set_passive_mask(None, (255, 100, 70), False)
         if (scan and ref and self._reference_transform is not None
-                and ref.get("mask_mode", "exclude") != "include"):
+                and scan.get("auto_mask") and scan.get("auto_use", True)):
             try:
-                size, _ = self._preview_size(scan)
-                detected = self._auto_preview(scan, size)
-                if detected is not None:     # the reference preview already tints its own mask
-                    detected = detected & ~self._painted_preview(scan, ref, size)
+                self.reference_view.show_exclusion_overlay(
+                    self._combined_preview(scan, ref), self._mask_overlay_color(ref), visible)
             except Exception:
-                detected = None
-        self.reference_view.set_passive_mask(
-            None if detected is None else np.where(detected, 255, 0).astype(np.uint8),
-            (255, 100, 70), visible)
+                pass
         blocked = self.auto_use_check.blockSignals(True)
         self.auto_use_check.setChecked(bool(scan.get("auto_use", True)) if scan else True)
         self.auto_use_check.blockSignals(blocked)
