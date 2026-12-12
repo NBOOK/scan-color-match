@@ -2545,7 +2545,11 @@ class ImageView(QGraphicsView):
         super().leaveEvent(event)
 
     def wheelEvent(self, event):
-        factor = 1.2 if event.angleDelta().y() > 0 else 1 / 1.2
+        delta = event.angleDelta()
+        delta = delta.y() or delta.x()      # Alt turns a vertical wheel into a horizontal one
+        if not delta:
+            return
+        factor = 1.2 if delta > 0 else 1 / 1.2
         cursor = event.position().toPoint()
         anchor = self.mapToScene(cursor)
         previous_anchor = self.transformationAnchor()
