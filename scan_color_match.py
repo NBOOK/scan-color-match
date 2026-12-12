@@ -272,6 +272,38 @@ def _segmented(buttons):
     return box
 
 
+class _StatusLine:
+    """Event messages shown over the state line for a few seconds (or while a task runs)."""
+    SECONDS = 6
+
+    def __init__(self, window):
+        self._window = window
+        self.event = ""
+        self._timer = QTimer(window)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._expired)
+
+    def setText(self, text):
+        self.event = str(text or "")
+        self._timer.start(self.SECONDS * 1000)
+        self._window._render_info()
+
+    def text(self):
+        return self.event
+
+    def clear(self):
+        self._timer.stop()
+        self.event = ""
+        self._window._render_info()
+
+    def _expired(self):
+        task = getattr(self._window, "task", None)
+        if task is not None and task.isRunning():
+            self._timer.start(self.SECONDS * 1000)
+        else:
+            self.clear()
+
+
 class SegmentedNumber(QWidget):
     """A small whole number picked from side-by-side buttons (QSpinBox-like interface)."""
     valueChanged = Signal(int)
@@ -3088,10 +3120,9 @@ class MainWindow(QMainWindow):
             "Final: original scan → the result shown, with the global switch and all local layers")
         info_row.addWidget(self.global_metric)
         center_layout.addLayout(info_row)
-        self.status = QLabel("Ready")      # the last line of the window, under the previews
-        self.status.setWordWrap(False)
-        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        center_layout.addWidget(self.status)
+        # One line under the previews: the state of the selected scan, with the latest event
+        # message ("Prepared 36.png") shown over it for a few seconds.
+        self.status = _StatusLine(self)
         splitter.addWidget(center)
 
         side_scroll = QScrollArea()
@@ -3284,6 +3315,19 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(2, 0)
         splitter.setSizes([250, 1100, 250])
 
+
+    def _set_state_text(self, text):
+        self._state_text = text
+        self._render_info()
+
+    def _render_info(self):
+        event = self.status.event
+        text = getattr(self, "_state_text", "")
+        if event:
+            stale = bool(self.project and not self.project.is_current())
+            text = (tr("Out of date") + " · " if stale else "") + tr(event)
+        self.view_info.setText(text)
+        self.view_info.setToolTip(self.view_info.text())
 
     def _error(self, message: str):
         QMessageBox.warning(self, "Scan Color Match", message)
@@ -3745,6 +3789,7 @@ class MainWindow(QMainWindow):
             return
         next_scan_id = current.data(Qt.ItemDataRole.UserRole) if current else None
         if next_scan_id != self.current_scan_id:
+            self.status.clear()
             self._active_preview_signature = None
         if next_scan_id != self.current_scan_id and self.result_view.mode == "polygon":
             self.result_view._clear_polygon()
@@ -4159,7 +4204,7 @@ class MainWindow(QMainWindow):
             self._update_scan_item(affected)
         self._refresh_color_metrics()
         self._update_edit_menu()
-        self.view_info.setText("Out of date · sampling mask changed · rerun needed")
+        self._set_state_text("Out of date · sampling mask changed · rerun needed")
         if not automatic:
             self.status.setText("Sampling mask saved. Run Color Match to update the LUT and corrections")
             self._queue_prepare_soon(scan)
@@ -5013,7 +5058,7 @@ class MainWindow(QMainWindow):
             self.result_view.set_original(None)
             self.reference_view.set_image(None)
             self._refresh_exclusion_overlay()
-            self.view_info.setText("Drop a scan into the left preview to begin.")
+            self._set_state_text("Drop a scan into the left preview to begin.")
             self._refresh_color_metrics()
             return
         source = Path(scan["path"])
@@ -5025,7 +5070,7 @@ class MainWindow(QMainWindow):
             self.result_view.set_original(None)
             self.reference_view.set_image(None)
             self._refresh_exclusion_overlay()
-            self.view_info.setText("Scan file is missing. Drop its new location into the left preview.")
+            self._set_state_text("Scan file is missing. Drop its new location into the left preview.")
             self._refresh_color_metrics()
             return
         run = self.project.run_dir()
@@ -5071,7 +5116,7 @@ class MainWindow(QMainWindow):
             self._sync_reference_to_result()
         self._refresh_exclusion_overlay()
         state = self.report.get("references", {}).get(ref["id"], {}) if ref else {}
-        self.view_info.setText(
+        self._set_state_text(
             ("Previous result · new match failed · " if showing_previous else
              "Previous result · rerun needed · " if not self.project.is_current() and source != Path(scan["path"])
              else "Out of date · " if not self.project.is_current() else "")
