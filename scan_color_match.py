@@ -236,7 +236,7 @@ def _save_mask_snapshots(snapshots):
                 temporary.unlink()
 
 
-SEGMENT_STYLE = ("QPushButton {{ border: 1px solid #b8c0c9; background: #f7f8fa; padding: 4px 6px;"
+SEGMENT_STYLE = ("QPushButton {{ border: 1px solid #b8c0c9; background: #f7f8fa; padding: 1px 6px;"
                  " color: #1f2933; {extra} }}"
                  "QPushButton:hover {{ background: #eaf1f8; }}"
                  "QPushButton:checked {{ background: #cfe4fa; border-color: #5b9bd5; color: #0b3d6b; }}"
