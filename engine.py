@@ -393,6 +393,51 @@ def alignment_signature(scan: dict, ref: dict) -> str:
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
+MISMATCH_FLOOR = 10.0     # ΔE76 a pixel must differ by, after the colour fit, to be called different content
+MISMATCH_SPREAD = 4.0     # ...and this many robust standard deviations above the typical residual
+MISMATCH_VOTE = .25       # share of the neighbourhood that must differ for the area to count
+
+
+def _delta_e_map(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    first = cv2.cvtColor(np.ascontiguousarray(left, np.float32).reshape(-1, 1, 3), cv2.COLOR_RGB2LAB)
+    second = cv2.cvtColor(np.ascontiguousarray(right, np.float32).reshape(-1, 1, 3), cv2.COLOR_RGB2LAB)
+    return np.linalg.norm(first.reshape(-1, 3) - second.reshape(-1, 3), axis=1)
+
+
+def _mismatch_mask(ms, scan, reference, valid, candidate):
+    """Where the scan shows other content than the reference (balloons, titles, logos).
+
+    A colour cast is what the polynomial LUT removes, so fit a trimmed one on the flat
+    pixels and look at what it leaves over: areas that stay far off are not a colour
+    problem and must not teach the LUT. Returns a bool mask, or None if no sane fit.
+    """
+    rng = np.random.default_rng(7)
+    pool = np.flatnonzero(candidate)
+    if len(pool) > 60000:
+        pool = rng.choice(pool, 60000, replace=False)
+    source = scan.reshape(-1, 3)[pool]
+    target = reference.reshape(-1, 3)[pool]
+    keep = np.ones(len(pool), bool)
+    for _ in range(3):
+        mapping = ms.fit_mapping(source[keep], target[keep])
+        residual = _delta_e_map(ms.apply_mapping(source, mapping), target)
+        median = float(np.median(residual[keep]))
+        spread = 1.4826 * float(np.median(np.abs(residual[keep] - median)))
+        threshold = max(median + MISMATCH_SPREAD * spread, MISMATCH_FLOOR)
+        keep = residual <= threshold
+        if np.count_nonzero(keep) < 1000:
+            return None
+    height, width = valid.shape
+    different = (_delta_e_map(ms.apply_mapping(scan, mapping), reference)
+                 .reshape(height, width) > threshold) & valid
+    window = max(5, round(max(height, width) / 150)) | 1
+    region = cv2.blur(different.astype(np.float32), (window, window)) > MISMATCH_VOTE
+    radius = max(3, round(max(height, width) / 250))
+    grown = cv2.dilate(region.astype(np.uint8),
+                       cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)))
+    return grown > 0
+
+
 def _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
                   exclude_mask=None, scan_exclude=None):
     height, width = scan_rgb.shape[:2]
@@ -425,10 +470,19 @@ def _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
             raise ValueError("Too few reliable color samples inside the reference sampling mask; "
                              "enlarge the included area or reduce the exclusions")
         raise ValueError("Too few reliable flat-color samples")
+    mismatch = _mismatch_mask(ms, scan, reference, valid, candidate)
+    if mismatch is not None:
+        trial_valid = valid & ~mismatch
+        trial_candidate = trial_valid & (edge <= limit)
+        if np.count_nonzero(trial_candidate) >= 10000:
+            valid, candidate = trial_valid, trial_candidate
+        else:
+            mismatch = None     # nothing usable would be left: keep the old behaviour
     return {
         "scan": scan, "reference": reference, "footprint": footprint,
         "valid": valid, "candidate": candidate, "edge": edge,
         "limit": max(limit, 1e-5), "scale": scale,
+        "mismatch": mismatch if mismatch is not None else np.zeros(valid.shape, bool),
     }
 
 
@@ -1175,6 +1229,17 @@ def _advance_passes(ms, scan, run_dir, target, metric, shared_mapping, cancel, w
     return updates
 
 
+def _save_mismatch(path: Path, mask: np.ndarray) -> None:
+    """Auto-detected different content, at the working resolution of the scan, for display."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not mask.any():
+        path.unlink(missing_ok=True)
+        return
+    temporary = path.with_name(path.stem + ".tmp" + path.suffix)
+    Image.fromarray(mask.astype(np.uint8) * 255, "L").save(temporary, compress_level=4)
+    replace_file(temporary, path)
+
+
 def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
     """Align references (reusing an unchanged earlier alignment) and save working data."""
     _check_cancel(cancel)
@@ -1228,6 +1293,7 @@ def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
                 "alignment_signature": signature,
                 "sampling_mask": reference_mask_mode(ref) if ref.get("exclude_mask") else None,
                 "sample_pixels": int(np.count_nonzero(work["candidate"])),
+                "auto_excluded_pixels": int(np.count_nonzero(work["mismatch"])),
             }
         except InterruptedError:
             raise
@@ -1239,6 +1305,9 @@ def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
             ref_done()
     del scan_rgb, scan_alpha
     group = None
+    if works:
+        different = np.logical_or.reduce([work["mismatch"] for work in works])
+        _save_mismatch(run_dir / "mismatch" / f"{scan['id']}.png", different)
     if successful:
         guarded = any(ref.get("exclude_mask") for ref in successful) or bool(scan.get("exclude_mask"))
         plan = _sample_plan(ref_samples, int(scan["id"][:8], 16))
@@ -1428,7 +1497,7 @@ def _run_project_parallel(data: dict, directory: Path, cancel: threading.Event, 
     metric, default_passes = fit_settings(data)
     run_id = uuid.uuid4().hex[:12]
     run_dir = directory / "cache" / "runs" / run_id
-    for name in ("base", "lut", "align", "reference-preview", "work", "passes", "evaluation"):
+    for name in ("base", "lut", "align", "reference-preview", "work", "passes", "evaluation", "mismatch"):
         (run_dir / name).mkdir(parents=True, exist_ok=True)
     all_scans = [scan for scan in data["scans"] if scan["path"]]
     if not all_scans:

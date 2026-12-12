@@ -1238,6 +1238,10 @@ class ImageView(QGraphicsView):
         self.mask_item.setZValue(5)
         self.mask_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.scene().addItem(self.mask_item)
+        self.auto_item = QGraphicsPixmapItem()   # areas the run found to differ from the reference
+        self.auto_item.setZValue(4.9)
+        self.auto_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self.scene().addItem(self.auto_item)
         self.mask_display_item = QGraphicsPixmapItem()
         self.mask_display_item.setZValue(5.5)
         self.mask_display_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
@@ -1601,6 +1605,18 @@ class ImageView(QGraphicsView):
         self.mask_item.setVisible(not self._compare and self.show_mask and not self.view_mask)
         self.mask_display_item.setVisible(not self._compare and self.view_mask)
 
+    def set_auto_exclusion(self, mask: np.ndarray | None, visible: bool):
+        """Tint the areas a run left out of sampling by itself (same coordinates as the image)."""
+        if mask is None or not visible or self.source_size == (0, 0):
+            self.auto_item.setPixmap(QPixmap())
+            return
+        rgba = np.zeros((*mask.shape, 4), dtype=np.uint8)
+        rgba[:, :, :3] = (255, 190, 0)
+        rgba[:, :, 3] = mask // 3
+        self.auto_item.setPixmap(_pixmap_from_array(rgba))
+        self.auto_item.setTransform(QTransform.fromScale(
+            self.source_size[0] / mask.shape[1], self.source_size[1] / mask.shape[0]))
+
     def set_show_mask(self, visible: bool):
         self.show_mask = visible
         self._update_mask_visibility()
@@ -1846,7 +1862,7 @@ class ImageView(QGraphicsView):
         self._render_mask_preview()
         self._update_mask_visibility()
 
-    def show_exclusion_overlay(self, preview: np.ndarray, color):
+    def show_exclusion_overlay(self, preview: np.ndarray, color, visible=True):
         """Show the reference sampling mask here (same coordinates as the other view)."""
         self.exclusion_overlay_active = True
         self._mask_key = None
@@ -1854,7 +1870,7 @@ class ImageView(QGraphicsView):
         self._overlay_selected = True
         self._overlay_other = None
         self.overlay_color = color
-        self.show_mask = True
+        self.show_mask = visible
         self._render_mask_preview()
 
     def clear_exclusion_overlay(self):
@@ -2614,6 +2630,7 @@ class MainWindow(QMainWindow):
         self._reference_masks = {}
         self._reference_mask_failures = set()
         self._reference_transform = None
+        self._auto_mask_cache = (None, None)
         self._alignment_view_inputs = {}
         self._build_ui()
         self._build_menus()
@@ -3716,7 +3733,6 @@ class MainWindow(QMainWindow):
             self._sync_scan_view()
         if editing:
             self.result_view.cancel_current_action()
-            self.show_exclusions.setChecked(True)
             self._exclusion_tool_changed()
             self.reference_view.setFocus()
             self.status.setText(
@@ -3771,7 +3787,8 @@ class MainWindow(QMainWindow):
             try:
                 scan_include = scan.get("mask_mode", "exclude") == "include"
                 view.show_exclusion_overlay(self._scan_mask_preview(scan),
-                                            (60, 200, 90) if scan_include else (255, 100, 70))
+                                            (60, 200, 90) if scan_include else (255, 100, 70),
+                                            self.show_exclusions.isChecked())
             except Exception as exc:
                 self.status.setText(str(exc) + "; Clear Mask to reset")
             if not self._scan_view_driven or view.mode != self._exclusion_mode:
@@ -4039,6 +4056,27 @@ class MainWindow(QMainWindow):
     def _refresh_exclusion_overlay(self, *_):
         self._refresh_exclusion_overlay_inner()
         self._sync_scan_view()
+        self._refresh_auto_exclusion()
+
+    def _auto_exclusion_mask(self):
+        """The areas the last run excluded by itself for the current scan, if any."""
+        scan = self._current_scan()
+        run = self.project.run_dir() if self.project else None
+        path = run / "mismatch" / f"{scan['id']}.png" if run and scan else None
+        if path is None or not path.exists():
+            return None
+        stamp = (str(path), path.stat().st_mtime_ns)
+        if self._auto_mask_cache[0] != stamp:
+            self._auto_mask_cache = (stamp, cv2.imread(str(path), cv2.IMREAD_GRAYSCALE))
+        return self._auto_mask_cache[1]
+
+    def _refresh_auto_exclusion(self):
+        mask = self._auto_exclusion_mask()
+        visible = self.show_exclusions.isChecked()
+        self.result_view.set_auto_exclusion(mask, visible)
+        # An aligned reference shares the scan's coordinates; an unaligned one does not.
+        self.reference_view.set_auto_exclusion(
+            mask if self._reference_transform is not None else None, visible)
 
     def _refresh_exclusion_overlay_inner(self):
         key = self._exclusion_key()
@@ -4082,7 +4120,7 @@ class MainWindow(QMainWindow):
         try:
             mask = self._reference_mask(ref) if enabled else None
             self.reference_view.set_exclusion(mask, self._reference_transform,
-                self.show_exclusions.isChecked() or self.edit_exclusions.isChecked())
+                                              self.show_exclusions.isChecked())
         except Exception as exc:
             self.reference_view.set_exclusion(None)
             self.edit_exclusions.setEnabled(False)
