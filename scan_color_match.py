@@ -3028,11 +3028,6 @@ class MainWindow(QMainWindow):
         self._set_progress_done(False)
         self.progress_bar.setFormat("")
         left_layout.addWidget(self.progress_bar)
-        self.status = QLabel("Ready")
-        self.status.setWordWrap(True)
-        self.status.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self.status.setMinimumHeight(2 * self.status.fontMetrics().lineSpacing() + 4)
-        left_layout.addWidget(self.status)
         left_layout.addWidget(_separator())
         export_row = QHBoxLayout()
         self.export_button = self._button("Export Current", self.export_current, export_row)
@@ -3093,6 +3088,10 @@ class MainWindow(QMainWindow):
             "Final: original scan → the result shown, with the global switch and all local layers")
         info_row.addWidget(self.global_metric)
         center_layout.addLayout(info_row)
+        self.status = QLabel("Ready")      # the last line of the window, under the previews
+        self.status.setWordWrap(False)
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        center_layout.addWidget(self.status)
         splitter.addWidget(center)
 
         side_scroll = QScrollArea()
