@@ -4332,7 +4332,7 @@ class MainWindow(QMainWindow):
             factor = math.sqrt(abs(float(np.linalg.det(matrix[:2, :2]))))
             scale = np.ones(2)
         stroke = engine.edit_reference_exclusion(np.zeros((size[1], size[0]), np.uint8),
-                                                 points * scale, "paint",
+                                                 points * scale, "paint" if kind == "erase" else kind,
                                                  max(1, int(round(radius * factor))), None) > 0
         painted = memo[1] | stroke if kind != "erase" else memo[1] & ~stroke
         painted.flags.writeable = False
