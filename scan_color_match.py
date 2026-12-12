@@ -4254,7 +4254,7 @@ class MainWindow(QMainWindow):
         """The reference's sampling mask mapped into the scan's coordinates, plus the detected
         areas: red where excluded, green where only that part is used (detected areas cut out)."""
         size, _ = self._preview_size(scan)
-        key = (self._reference_mask_key(ref), ref.get("mask_mode"), scan["id"], scan.get("auto_mask_digest"),
+        key = (ref["id"], self._reference_mask_key(ref), ref.get("mask_mode"), scan["id"], scan.get("auto_mask_digest"),
                scan.get("auto_use", True), None if self._reference_transform is None
                else self._reference_transform.tobytes(), size)
         cached = getattr(self, "_combined_memo", None)
@@ -4264,11 +4264,29 @@ class MainWindow(QMainWindow):
         include = bool(ref.get("exclude_mask")) and ref.get("mask_mode", "exclude") == "include"
         auto = self._auto_preview(scan, size)
         if auto is not None:
+            auto = auto & self._footprint_preview(scan, ref, size)     # only this reference's part
             painted = painted & ~auto if include else painted | auto
         result = np.where(painted, 255, 0).astype(np.uint8)
         result.flags.writeable = False
         self._combined_memo = (key, result)
         return result
+
+    def _footprint_preview(self, scan, ref, size):
+        """Where the reference covers the scan (bool, preview grid)."""
+        covered = np.zeros((size[1], size[0]), np.uint8)
+        transform = self._reference_transform
+        if transform is None:
+            return covered > 0
+        try:
+            ref_w, ref_h = engine.validate_image(ref["path"])
+            width, height = engine.validate_image(scan["path"])
+        except Exception:
+            return covered > 0
+        corners = np.array([[[0, 0], [ref_w, 0], [ref_w, ref_h], [0, ref_h]]], np.float32)
+        matrix = np.diag([size[0] / width, size[1] / height, 1.0]) @ transform
+        polygon = cv2.perspectiveTransform(corners, matrix)[0]
+        cv2.fillConvexPoly(covered, np.round(polygon).astype(np.int32), 1)
+        return covered > 0
 
     def _painted_preview(self, scan, ref, size):
         """Only the reference's own mask, warped into the scan's preview grid (bool)."""
@@ -4495,8 +4513,8 @@ class MainWindow(QMainWindow):
                 signature = engine.prepare_signature(self.project, scan)
             except OSError:
                 signature = None
-            points = engine.load_prepared_points(self.project.directory, scan["id"], signature) \
-                if signature else None
+            points = engine.load_prepared_points(self.project.directory, scan["id"], signature,
+                                                 ref["id"] if ref else None) if signature else None
             if points is None and signature and self._prepare_failed.get(scan["id"]) != signature:
                 self._queue_prepare(scan)
         shape, flat = points if points else (None, None)
