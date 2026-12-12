@@ -3956,7 +3956,7 @@ class MainWindow(QMainWindow):
                 name = Path(other["path"]).name if other["path"] else ""
                 add(modes, tr(f"Use #{number} {name} LUT"), f"follow:{other['id']}")
         menu.addSeparator()
-        redetect = menu.addAction(tr("Re-detect different content"))
+        redetect = menu.addAction(tr("Regenerate auto mask"))
         redetect.setEnabled(any(scan["refs"] for scan in scans))
         redetect.triggered.connect(lambda: self._redetect(scans))
         menu.addAction(tr("Delete")).triggered.connect(self.remove_selected_scans)
