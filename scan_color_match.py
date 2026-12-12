@@ -840,6 +840,14 @@ CURSOR_FRAME_SECONDS = 1 / 120
 BRUSH_CURSOR_MAX_PIXELS = 1024
 
 
+def _load_homography(path: Path) -> np.ndarray:
+    """A run's alignment (.npy) or the project's cached one (.npz, named by its inputs)."""
+    if Path(path).suffix == ".npz":
+        with np.load(path) as data:
+            return data["homography"]
+    return np.load(path)
+
+
 def _image_key(path: Path | None, virtual_size=None, alignment_path: Path | None = None):
     """Identity of a displayed image: its file, and for a reference its alignment."""
     metadata = path.stat() if path and path.exists() else None
@@ -865,7 +873,7 @@ def _build_preview(path: Path, alignment_path: Path | None = None,
         width, height = virtual_size
         scale = min(1.0, PREVIEW_MAX_SIDE / max(width, height))
         target = (max(1, round(width * scale)), max(1, round(height * scale)))
-        homography = np.load(alignment_path)
+        homography = _load_homography(alignment_path)
         output_scale = np.diag([target[0] / width, target[1] / height, 1.0])
         return cv2.warpPerspective(rgba, output_scale @ homography, target,
                                    flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
@@ -1630,7 +1638,7 @@ class ImageView(QGraphicsView):
         canvas = cv2.dilate(canvas.reshape(shape), np.ones((3, 3), np.uint8))
         rgba = np.zeros((*shape, 4), dtype=np.uint8)
         rgba[:, :, :3] = (0, 190, 255)
-        rgba[:, :, 3] = canvas * 220 // 255
+        rgba[:, :, 3] = np.where(canvas > 0, 220, 0)
         self.points_item.setPixmap(_pixmap_from_array(rgba))
         self.points_item.setTransform(QTransform.fromScale(
             self.source_size[0] / shape[1], self.source_size[1] / shape[0]))
@@ -4257,7 +4265,7 @@ class MainWindow(QMainWindow):
         else:
             self.status.setText(f"Prepared {Path(scan['path']).name}")
         if self._current_scan() is scan:
-            self._refresh_exclusion_overlay()
+            self._refresh_image()
 
     def _start_run_if_prepared(self):
         if self._run_after_prepare and not self._prepare_busy() and not (self.task and self.task.isRunning()):
@@ -4326,13 +4334,28 @@ class MainWindow(QMainWindow):
         if not ref or not alignment or not alignment.exists() or not Path(ref["path"]).exists():
             return None
         signature = engine.alignment_signature(scan, ref)
+        if alignment.suffix == ".npz":      # cached by the prepare step: named by its inputs
+            return _load_homography(alignment) if alignment.name.endswith(f"-{signature}.npz") else None
         key = self._exclusion_key()
         stored = self.report.get("references", {}).get(ref["id"], {}).get("alignment_signature")
         if stored == signature or (stored is None and self.project.is_current()):
             self._alignment_view_inputs[key] = signature
         if self._alignment_view_inputs.get(key) != signature:
             return None
-        return np.load(alignment)
+        return _load_homography(alignment)
+
+    def _alignment_file(self, scan, ref):
+        """Where this pair's alignment is: the project's cache (exact), else the last run's."""
+        if not ref:
+            return None
+        run = self.project.run_dir()
+        path = run / "align" / f"{ref['id']}.npy" if run else None
+        try:
+            cached = (self.project.directory / "cache" / "alignments"
+                      / f"{ref['id']}-{engine.alignment_signature(scan, ref)}.npz")
+        except OSError:
+            return path
+        return cached if cached.exists() else path
 
     def _reference_label(self, ref):
         if not Path(ref["path"]).exists():
@@ -4640,7 +4663,7 @@ class MainWindow(QMainWindow):
                 run = self.project.run_dir()
                 for ref in scan["refs"]:
                     ref_path = Path(ref["path"])
-                    alignment = run / "align" / f"{ref['id']}.npy" if run else None
+                    alignment = self._alignment_file(scan, ref)
                     if self._reference_alignment(scan, ref, alignment) is not None:
                         size = engine.validate_image(str(source))
                         key = _image_key(ref_path, size, alignment)
@@ -4825,7 +4848,7 @@ class MainWindow(QMainWindow):
             self.result_view.preload_image(calibrated)
         ref = self._current_ref()
         aligned = run / "reference-preview" / f"{ref['id']}.png" if run and ref else None
-        alignment = run / "align" / f"{ref['id']}.npy" if run and ref else None
+        alignment = self._alignment_file(scan, ref)
         self._reference_transform = self._reference_alignment(scan, ref, alignment)
         if self._reference_transform is not None:
             self.reference_view.set_image(Path(ref["path"]),

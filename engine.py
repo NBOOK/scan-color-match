@@ -415,8 +415,9 @@ def _alignment_for(ms, directory: Path, scan: dict, ref: dict, scan_rgb, ref_rgb
 
 MISMATCH_FLOOR = 10.0     # ΔE76 a pixel must differ by, after the colour fit, to be called different content
 MISMATCH_SPREAD = 4.0     # ...and this many robust standard deviations above the typical residual
-MISMATCH_VOTE = .5        # share of the flat pixels around that must differ for the area to count
-MISMATCH_EVIDENCE = .15   # ...and the share of the neighbourhood that has to be flat to say anything
+MISMATCH_VOTE = .5        # share of the voting pixels around that must differ for the area to count
+MISMATCH_MIN_AREA = .0004   # smallest area, as a share of the page, that can be different content
+MISMATCH_EVIDENCE = .15   # ...and the share of the neighbourhood that has to vote at all
 
 
 def _delta_e_map(left: np.ndarray, right: np.ndarray) -> np.ndarray:
@@ -434,8 +435,9 @@ def _mismatch_mask(ms, scan, reference, valid, candidate):
     """
     rng = np.random.default_rng(7)
     pool = np.flatnonzero(candidate)
-    if len(pool) > 60000:
-        pool = rng.choice(pool, 60000, replace=False)
+    # Stratified, so that rare colours (the darks, saturated accents) shape the fit as
+    # much as the paper; else they would look "different" just for being fitted badly.
+    pool = pool[_stratified_choice(scan.reshape(-1, 3)[pool], 60000, rng)]
     source = scan.reshape(-1, 3)[pool]
     target = reference.reshape(-1, 3)[pool]
     keep = np.ones(len(pool), bool)
@@ -449,14 +451,29 @@ def _mismatch_mask(ms, scan, reference, valid, candidate):
         if np.count_nonzero(keep) < 1000:
             return None
     height, width = valid.shape
-    # Only flat pixels vote: along lines and edges a hair of misregistration already
-    # looks like a different colour, which says nothing about the content.
+    # Where both images have an edge, a hair of misregistration already looks like a
+    # different colour and says nothing about the content: those pixels do not vote.
+    # A flat scan over a detailed reference (a balloon over the art) or the reverse does.
+    edges = []
+    for image in (scan, reference):
+        strength = ms.gradient_strength(image)
+        edges.append(strength > float(np.quantile(strength[valid], .68)))
+    evidence_mask = valid & ~(edges[0] & edges[1])
     different = (_delta_e_map(ms.apply_mapping(scan, mapping), reference)
-                 .reshape(height, width) > threshold) & candidate
+                 .reshape(height, width) > threshold) & evidence_mask
     window = max(5, round(max(height, width) / 150)) | 1
-    evidence = cv2.blur(candidate.astype(np.float32), (window, window))
+    evidence = cv2.blur(evidence_mask.astype(np.float32), (window, window))
     votes = cv2.blur(different.astype(np.float32), (window, window))
     region = (evidence > MISMATCH_EVIDENCE) & (votes > MISMATCH_VOTE * evidence)
+    # Balloons and titles are fat and big; what is left along fine lines (a sharper
+    # reference than the scan) is thin and small.
+    opening = max(4, round(max(height, width) / 200))
+    region = cv2.morphologyEx(region.astype(np.uint8), cv2.MORPH_OPEN,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * opening + 1, 2 * opening + 1)))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(region, connectivity=8)
+    large = stats[:, cv2.CC_STAT_AREA] >= MISMATCH_MIN_AREA * height * width
+    large[0] = False
+    region = large[labels]
     radius = max(3, round(max(height, width) / 250))
     grown = cv2.dilate(region.astype(np.uint8),
                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)))
