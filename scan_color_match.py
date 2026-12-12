@@ -4165,6 +4165,8 @@ class MainWindow(QMainWindow):
         self.passes_box.setValue(passes)
         self.project_label.setText(self.project.directory.name if self.project else "No project")
         self.project_label.setToolTip(str(self.project.directory) if self.project else "")
+        scroll = self.scan_list.verticalScrollBar()
+        scroll_value = scroll.value()      # rebuilding the list must not move what the user sees
         self.scan_list.clear()
         if self.project:
             for index, scan in enumerate(self.project.data["scans"]):
@@ -4176,6 +4178,8 @@ class MainWindow(QMainWindow):
             if self.current_scan_id is None and self.project.data["scans"]:
                 self.current_scan_id = self.project.data["scans"][0]["id"]
                 self.scan_list.setCurrentRow(0)
+        scroll.setValue(scroll_value)
+        QTimer.singleShot(0, lambda: scroll.setValue(scroll_value))   # after the layout settles
         self._building = False
         self._refresh_details()
 
