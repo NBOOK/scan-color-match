@@ -3042,17 +3042,26 @@ class MainWindow(QMainWindow):
         self.mask_mode_group.addButton(self.mask_mode_include)
         self.mask_mode_include.toggled.connect(self._mask_mode_changed)
         mask_mode_row = QHBoxLayout()
-        mask_mode_row.addWidget(self.mask_mode_exclude)
-        mask_mode_row.addWidget(self.mask_mode_include)
+        self.auto_mask_check = QCheckBox("Auto mask")
+        self.auto_mask_check.setToolTip(
+            "Mark content the scan has and the reference lacks (balloons, titles, logos) in the "
+            "scan's mask by itself. Off: masks are only what you paint")
+        self.auto_mask_check.setChecked(True)
+        self.auto_mask_check.toggled.connect(self._auto_mask_toggled)
+        mask_mode_row.addWidget(self.auto_mask_check)
+        mask_grid = QGridLayout()
+        mask_grid.addWidget(self.mask_mode_exclude, 0, 0)
+        mask_grid.addWidget(self.mask_mode_include, 0, 1)
+        mask_mode_row.addLayout(mask_grid)
         mask_mode_row.addStretch(1)
         self.show_exclusions = QCheckBox("Show mask")
         self.show_exclusions.setChecked(True)
         self.show_exclusions.toggled.connect(self._refresh_exclusion_overlay)
-        mask_mode_row.addWidget(self.show_exclusions)
+        mask_grid.addWidget(self.show_exclusions, 1, 0)
         self.show_points = QCheckBox("Show sample points")
         self.show_points.setToolTip("Mark the pixels the LUT is fitted on, in both previews")
         self.show_points.toggled.connect(self._refresh_exclusion_overlay)
-        mask_mode_row.addWidget(self.show_points)
+        mask_grid.addWidget(self.show_points, 1, 1)
         controls.addLayout(mask_mode_row)
         exclusion_row = QHBoxLayout()
         self.edit_exclusions = self._button("Edit Mask", None, exclusion_row)
@@ -4142,8 +4151,19 @@ class MainWindow(QMainWindow):
     # -- step one: align, find content the reference lacks, pick the samples ----------------
 
     def _scan_needs_detection(self, scan):
-        return bool(scan["refs"] and scan["path"] and not scan.get("auto_masked")
+        return bool(self.project and self.project.data.get("auto_mask", True)
+                    and scan["refs"] and scan["path"] and not scan.get("auto_masked")
                     and any(ref.get("enabled", True) for ref in scan["refs"]))
+
+    def _auto_mask_toggled(self, checked):
+        if self._building or not self.project:
+            return
+        self.project.data["auto_mask"] = bool(checked)
+        self.project.save()
+        if checked:
+            for scan in self.project.data["scans"]:
+                if self._scan_needs_detection(scan):
+                    self._queue_prepare(scan)
 
     def _prepare_busy(self):
         return bool(self._prepare_queue or self._prepare_active)
@@ -4489,6 +4509,7 @@ class MainWindow(QMainWindow):
         metric, passes = engine.fit_settings(self.project.data if self.project else {})
         (self.fit_de76 if metric == "de76" else self.fit_rgb).setChecked(True)
         self.passes_box.setValue(passes)
+        self.auto_mask_check.setChecked(bool(self.project.data.get("auto_mask", True)) if self.project else True)
         self.project_label.setText(self.project.directory.name if self.project else "No project")
         self.project_label.setToolTip(str(self.project.directory) if self.project else "")
         scroll = self.scan_list.verticalScrollBar()
