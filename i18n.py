@@ -140,7 +140,7 @@ ZH = {
     "Leave the detected areas out of sampling for this scan only (shown red; erase what should be used). Off: this scan ignores them":
         "仅对这张扫图：把检测到的区域排除在取样之外（显示为红色，需要使用的部分用橡皮擦掉）。关闭后这张扫图不使用它们",
     "Mark the pixels the LUT is fitted on, in both previews": "在两个预览里标出用于拟合 LUT 的像素",
-    "Re-detect different content": "重新检测不一致区域",
+    "Regenerate auto mask": "重新生成遮罩",
     "Preparing scans first (aligning, finding different content); the run starts when they are ready":
         "先准备扫图（对齐、查找不一致内容），完成后自动开始运行",
     "Rectangle": "矩形",
