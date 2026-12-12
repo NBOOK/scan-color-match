@@ -108,6 +108,7 @@ ZH = {
     "Use reference": "使用此参考图",
     "Disabled: not used for color matching. Check to use it again": "已停用：不参与校色。勾选即可重新启用",
     "Sampling Mask": "取样遮罩",
+    "Layer Mask Tools": "图层遮罩工具",
     "Paint on either preview: the left one is the scan's own sampling mask, the right one the reference's. The options below and Clear Mask apply to the mask you used last":
         "在任一预览上都可以画：左边是扫图自己的取样遮罩，右边是参考图的。下面的选项和「清除遮罩」作用于你最近使用的那一个遮罩",
     "Paint on the reference preview which reference colors may be used as evidence; saved in "
@@ -550,7 +551,7 @@ QUICK_START_ZH = (
     "<p><b>3.</b> 选择“共享”或“独立 LUT”，然后点“运行校色”。没有参考图的扫图使用共享 LUT。"
     "添加参考图后，程序会在后台自动对齐，并把参考图上没有的内容（气泡、标题、徽标）自动标成红色；"
     "需要使用的部分用橡皮擦掉，也可以关掉“自动遮罩”或“使用自动遮罩”。“显示采样点”会标出用于拟合 LUT 的像素。"
-    "如果参考图只有一部分和扫图对应，在参考图预览上点“编辑遮罩”：排除水印或对不上的内容，"
+    "如果参考图只有一部分和扫图对应，在任一预览上选“取样遮罩”下的“多边形”“画笔”“橡皮擦”工具：排除水印或对不上的内容，"
     "或切换到“仅用选区”并涂出对应的部分。遮罩只限制训练样本，LUT 仍然作用于整张扫图。"
     "如果对齐失败，先把参考图裁切到与扫图对应的部分再添加。</p>"
     "<p><b>4.</b> 局部修正：选中参考图，用画笔涂抹或用多边形圈出区域，然后点“全部精修”。"
