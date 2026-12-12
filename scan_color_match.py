@@ -4187,12 +4187,20 @@ class MainWindow(QMainWindow):
     def _combined_preview(self, scan, ref):
         """The reference's sampling mask mapped into the scan's coordinates, plus the detected
         areas: red where excluded, green where only that part is used (detected areas cut out)."""
-        size, (width, height) = self._preview_size(scan)
+        size, _ = self._preview_size(scan)
+        painted = self._painted_preview(scan, ref, size)
+        include = bool(ref.get("exclude_mask")) and ref.get("mask_mode", "exclude") == "include"
+        auto = self._auto_preview(scan, size)
+        if auto is not None:
+            painted = painted & ~auto if include else painted | auto
+        return np.where(painted, 255, 0).astype(np.uint8)
+
+    def _painted_preview(self, scan, ref, size):
+        """Only the reference's own mask, warped into the scan's preview grid (bool)."""
+        width, height = engine.validate_image(scan["path"])
         transform = self._reference_transform
         painted = np.zeros((size[1], size[0]), bool)
-        include = False
         if ref.get("exclude_mask") and transform is not None:
-            include = ref.get("mask_mode", "exclude") == "include"
             mask = self._reference_mask(ref)
             ref_h, ref_w = mask.shape
             factor = min(1.0, 2 * 1800 / max(mask.shape))
@@ -4202,10 +4210,7 @@ class MainWindow(QMainWindow):
                 mask = cv2.resize(mask, small, interpolation=cv2.INTER_AREA)
                 matrix = matrix @ np.diag([ref_w / small[0], ref_h / small[1], 1.0])
             painted = engine.warp_exclusion(mask, matrix, size, margin=0)
-        auto = self._auto_preview(scan, size)
-        if auto is not None:
-            painted = painted & ~auto if include else painted | auto
-        return np.where(painted, 255, 0).astype(np.uint8)
+        return painted
 
     def _after_exclusion_edit(self, scan=None, automatic=False):
         scan = scan or self._current_scan()
@@ -4401,6 +4406,8 @@ class MainWindow(QMainWindow):
             try:
                 size, _ = self._preview_size(scan)
                 detected = self._auto_preview(scan, size)
+                if detected is not None:     # the reference preview already tints its own mask
+                    detected = detected & ~self._painted_preview(scan, ref, size)
             except Exception:
                 detected = None
         self.reference_view.set_passive_mask(
