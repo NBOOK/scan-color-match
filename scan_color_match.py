@@ -4231,19 +4231,34 @@ class MainWindow(QMainWindow):
         auto = self._scan_auto(scan) if scan.get("auto_use", True) else None
         if auto is None:
             return None
+        key = (scan["id"], scan.get("auto_mask_digest"), size)
+        cached = getattr(self, "_auto_preview_memo", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         small = cv2.resize(auto, size, interpolation=cv2.INTER_AREA) if auto.shape[::-1] != size else auto
-        return small > 0
+        result = small > 0
+        self._auto_preview_memo = (key, result)
+        return result
 
     def _combined_preview(self, scan, ref):
         """The reference's sampling mask mapped into the scan's coordinates, plus the detected
         areas: red where excluded, green where only that part is used (detected areas cut out)."""
         size, _ = self._preview_size(scan)
+        key = (self._reference_mask_key(ref), ref.get("mask_mode"), scan["id"], scan.get("auto_mask_digest"),
+               scan.get("auto_use", True), None if self._reference_transform is None
+               else self._reference_transform.tobytes(), size)
+        cached = getattr(self, "_combined_memo", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]            # both previews, the overlay and the passive layer share it
         painted = self._painted_preview(scan, ref, size)
         include = bool(ref.get("exclude_mask")) and ref.get("mask_mode", "exclude") == "include"
         auto = self._auto_preview(scan, size)
         if auto is not None:
             painted = painted & ~auto if include else painted | auto
-        return np.where(painted, 255, 0).astype(np.uint8)
+        result = np.where(painted, 255, 0).astype(np.uint8)
+        result.flags.writeable = False
+        self._combined_memo = (key, result)
+        return result
 
     def _painted_preview(self, scan, ref, size):
         """Only the reference's own mask, warped into the scan's preview grid (bool)."""
@@ -4676,8 +4691,12 @@ class MainWindow(QMainWindow):
             return
         try:
             mask = self._reference_mask(ref) if enabled else None
-            self.reference_view.set_exclusion(mask, self._reference_transform,
-                                              self.show_exclusions.isChecked())
+            scan_now = self._current_scan()
+            if not (enabled and self._reference_transform is not None and scan_now
+                    and scan_now.get("auto_mask") and scan_now.get("auto_use", True)):
+                self.reference_view.set_exclusion(mask, self._reference_transform,
+                                                  self.show_exclusions.isChecked())
+            # (with detected areas the combined overlay is set right after, in one pass)
         except Exception as exc:
             self.reference_view.set_exclusion(None)
             self.edit_exclusions.setEnabled(False)

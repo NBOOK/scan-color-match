@@ -351,8 +351,24 @@ def edit_reference_exclusion(mask: np.ndarray, points, kind: str, radius: int,
         return result
     translation = np.array([[1, 0, origin[0]], [0, 1, origin[1]], [0, 0, 1]], np.float64)
     to_reference = np.linalg.inv(transform) if transform is not None else np.eye(3)
-    coverage = warp_exclusion(delta, to_reference @ translation,
-                              (mask.shape[1], mask.shape[0]), margin=0)
+    matrix = to_reference @ translation
+    # Only the window the stroke lands in (a full-size warp of a small stroke costs ~0.3 s).
+    corners = np.array([[0, 0], [size[0], 0], [size[0], size[1]], [0, size[1]]], np.float64)
+    mapped = cv2.perspectiveTransform(corners.reshape(-1, 1, 2), matrix).reshape(-1, 2)
+    height, width = mask.shape
+    if np.isfinite(mapped).all():
+        left, top = max(int(np.floor(mapped[:, 0].min())) - 3, 0), max(int(np.floor(mapped[:, 1].min())) - 3, 0)
+        right = min(int(np.ceil(mapped[:, 0].max())) + 4, width)
+        bottom = min(int(np.ceil(mapped[:, 1].max())) + 4, height)
+        if right <= left or bottom <= top:
+            return mask.copy()
+        shift = np.array([[1, 0, -left], [0, 1, -top], [0, 0, 1]], np.float64)
+        part = warp_exclusion(delta, shift @ matrix, (right - left, bottom - top), margin=0)
+        result = mask.copy()
+        window = result[top:bottom, left:right]
+        window[part] = 0 if kind == "erase" else 255
+        return result
+    coverage = warp_exclusion(delta, matrix, (width, height), margin=0)
     result = mask.copy()
     result[coverage] = 0 if kind == "erase" else 255
     return result
