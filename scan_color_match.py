@@ -2333,7 +2333,11 @@ class ImageView(QGraphicsView):
     def _point(self, event) -> QPointF:
         point = self.mapToScene(event.position().toPoint())
         width, height = self.source_size
-        return QPointF(max(0, min(width - 1, point.x())), max(0, min(height - 1, point.y())))
+        # A brush may be centred outside the image (only its part inside paints): keep the
+        # centre where the pointer is, within one brush radius of the edge.
+        margin = self.brush_radius if self.mode in {"paint", "erase"} else 0
+        return QPointF(max(-margin, min(width - 1 + margin, point.x())),
+                       max(-margin, min(height - 1 + margin, point.y())))
 
     def mousePressEvent(self, event):
         if (event.button() == Qt.MouseButton.RightButton
