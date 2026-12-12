@@ -236,8 +236,15 @@ def _save_mask_snapshots(snapshots):
                 temporary.unlink()
 
 
+BUTTON_STYLE = ("QPushButton { border: 1px solid #b8c0c9; background: #f7f8fa; padding: 1px 10px;"
+                " color: #1f2933; border-radius: 4px; }"
+                "QPushButton:hover { background: #eaf1f8; }"
+                "QPushButton:pressed { background: #d5e3f2; }"
+                "QPushButton:checked { background: #cfe4fa; border-color: #5b9bd5; color: #0b3d6b; }"
+                "QPushButton:disabled { color: #9aa5b1; background: #f0f1f3; }")
+
 SEGMENT_STYLE = ("QPushButton {{ border: 1px solid #b8c0c9; background: #f7f8fa; padding: 1px 6px;"
-                 " color: #1f2933; {extra} }}"
+                 " color: #1f2933; border-radius: 0; {extra} }}"
                  "QPushButton:hover {{ background: #eaf1f8; }}"
                  "QPushButton:checked {{ background: #cfe4fa; border-color: #5b9bd5; color: #0b3d6b; }}"
                  "QPushButton:disabled {{ color: #9aa5b1; }}")
@@ -2907,6 +2914,7 @@ class MainWindow(QMainWindow):
         return button
 
     def _build_ui(self):
+        self.setStyleSheet(BUTTON_STYLE)
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
@@ -2996,6 +3004,7 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(_separator())
         # One large button: Run Color Match, and Cancel while any task runs.
         self.run_button = QPushButton("Run Color Match")
+        self.run_button.setStyleSheet("padding: 5px 10px; font-weight: bold;")
         self.run_button.clicked.connect(self._run_or_cancel)
         left_layout.addWidget(self.run_button)
         self.progress_bar = QProgressBar()
