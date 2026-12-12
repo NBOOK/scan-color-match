@@ -1390,7 +1390,7 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
     ms = _matcher()
     directory = Path(directory)
     scan_rgb, scan_alpha, _ = load_image(scan["path"])
-    references, points, mismatches, shape = {}, [], [], None
+    references, points, mismatches, shape, per_ref = {}, [], [], None, {}
     for ref in scan["refs"]:
         _check_cancel(cancel)
         if not ref.get("enabled", True) or not Path(ref["path"]).exists():
@@ -1409,6 +1409,7 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
             rng = np.random.default_rng(int(ref["id"][:8], 16))
             indexes = indexes[_stratified_choice(work["scan"].reshape(-1, 3)[indexes], 30000, rng)]
             points.append(indexes)
+            per_ref["points_" + ref["id"]] = indexes.astype(np.int32)
             if detect:
                 mismatches.append(work["mismatch"])
             shape = work["scan"].shape[:2]
@@ -1425,7 +1426,7 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.stem + "-tmp.npz")
         np.savez(temporary, signature=np.array(signature), shape=np.array(shape),
-                 points=np.unique(np.concatenate(points)).astype(np.int32))
+                 points=np.unique(np.concatenate(points)).astype(np.int32), **per_ref)
         replace_file(temporary, path)
         older = sorted(path.parent.glob(f"{scan['id']}-*.npz"), key=lambda item: item.stat().st_mtime,
                        reverse=True)
@@ -1439,20 +1440,23 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
 
 def alias_prepared_points(directory: Path, scan_id: str, source: str, target: str) -> bool:
     """Reuse the samples picked for ``source`` as those of ``target`` (an equivalent input)."""
-    found = load_prepared_points(directory, scan_id, source)
-    if found is None:
+    try:
+        with np.load(_prepared_path(directory, scan_id, source)) as data:
+            content = {key: data[key] for key in data.files}
+    except Exception:
         return False
-    shape, points = found
+    content["signature"] = np.array(target)
     path = _prepared_path(directory, scan_id, target)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.stem + "-tmp.npz")
-    np.savez(temporary, signature=np.array(target), shape=np.array(shape), points=points)
+    np.savez(temporary, **content)
     replace_file(temporary, path)
     return True
 
 
-def load_prepared_points(directory: Path, scan_id: str, signature: str):
-    """(shape, flat positions) of the saved sample points, if they match ``signature``."""
+def load_prepared_points(directory: Path, scan_id: str, signature: str, ref_id: str | None = None):
+    """(shape, flat positions) of the saved sample points, if they match ``signature``
+    (``ref_id``: only those picked for that reference)."""
     path = _prepared_path(directory, scan_id, signature)
     if not path.exists():
         return None
@@ -1460,7 +1464,8 @@ def load_prepared_points(directory: Path, scan_id: str, signature: str):
         with np.load(path) as data:
             if str(data["signature"]) != signature:
                 return None
-            return tuple(int(value) for value in data["shape"]), data["points"]
+            key = "points_" + ref_id if ref_id else "points"
+            return tuple(int(value) for value in data["shape"]), data[key if key in data.files else "points"]
     except Exception:
         return None
 
