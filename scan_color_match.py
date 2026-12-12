@@ -3042,10 +3042,10 @@ class MainWindow(QMainWindow):
         self.mask_mode_group.addButton(self.mask_mode_include)
         self.mask_mode_include.toggled.connect(self._mask_mode_changed)
         mask_mode_row = QHBoxLayout()
-        self.auto_mask_check = QCheckBox("Auto mask")
+        self.auto_mask_check = QCheckBox("Compute auto mask")
         self.auto_mask_check.setToolTip(
-            "Mark content the scan has and the reference lacks (balloons, titles, logos) in the "
-            "scan's mask by itself. Off: masks are only what you paint")
+            "Look for content the scan has and the reference lacks (balloons, titles, logos) by "
+            "itself, for every scan. Off: nothing is detected; alignment and sampling still run")
         self.auto_mask_check.setChecked(True)
         self.auto_mask_check.toggled.connect(self._auto_mask_toggled)
         mask_mode_row.addWidget(self.auto_mask_check)
@@ -3053,6 +3053,13 @@ class MainWindow(QMainWindow):
         mask_grid.addWidget(self.mask_mode_exclude, 0, 0)
         mask_grid.addWidget(self.mask_mode_include, 0, 1)
         mask_mode_row.addLayout(mask_grid)
+        self.auto_use_check = QCheckBox("Use auto mask")
+        self.auto_use_check.setToolTip(
+            "Leave the detected areas out of sampling for this scan only (shown red; erase "
+            "what should be used). Off: this scan ignores them")
+        self.auto_use_check.setChecked(True)
+        self.auto_use_check.toggled.connect(self._auto_use_toggled)
+        mask_mode_row.addWidget(self.auto_use_check)
         mask_mode_row.addStretch(1)
         self.show_exclusions = QCheckBox("Show mask")
         self.show_exclusions.setChecked(True)
@@ -3843,9 +3850,8 @@ class MainWindow(QMainWindow):
         if active:
             view.live_stroke = None  # no layer preview for mask strokes
             try:
-                scan_include = scan.get("mask_mode", "exclude") == "include"
                 view.show_exclusion_overlay(self._scan_mask_preview(scan),
-                                            (60, 200, 90) if scan_include else (255, 100, 70),
+                                            self._scan_overlay_color(scan),
                                             self.show_exclusions.isChecked())
             except Exception as exc:
                 self.status.setText(str(exc) + "; Clear Mask to reset")
@@ -3960,7 +3966,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _exclusion_snapshot(ref):
-        return {key: ref[key] for key in ("exclude_mask", "exclude_mask_digest") if key in ref}
+        return {key: ref[key] for key in ("exclude_mask", "exclude_mask_digest", "auto_mask",
+                                          "auto_mask_digest") if key in ref}
 
     def _scan_mask_key(self, scan):
         return (str(self.project.directory), scan.get("exclude_mask"), scan.get("exclude_mask_digest"),
@@ -3987,8 +3994,38 @@ class MainWindow(QMainWindow):
         width, height = engine.validate_image(scan["path"])
         return np.zeros((height, width), np.uint8)
 
+    def _scan_auto(self, scan):
+        """The detected layer of this scan (scan coordinates), or None."""
+        if not scan.get("auto_mask"):
+            return None
+        key = ("auto", str(self.project.directory), scan["auto_mask"],
+               scan.get("auto_mask_digest"), scan["path"])
+        layer = self._reference_masks.get(key)
+        if layer is None:
+            layer = engine.load_scan_mask(self.project.directory, scan, "auto_mask")
+            layer.flags.writeable = False
+            self._reference_masks[key] = layer
+            while len(self._reference_masks) > 6:
+                self._reference_masks.pop(next(iter(self._reference_masks)))
+        return layer
+
+    @staticmethod
+    def _scan_mask_includes(scan):
+        return scan.get("mask_mode", "exclude") == "include" and bool(scan.get("exclude_mask"))
+
+    def _scan_overlay_color(self, scan):
+        return (60, 200, 90) if scan and self._scan_mask_includes(scan) else (255, 100, 70)
+
+    def _has_scan_mask(self, scan):
+        return bool(scan and (scan.get("exclude_mask")
+                              or (scan.get("auto_mask") and scan.get("auto_use", True))))
+
     def _scan_mask_preview(self, scan):
         mask = self._scan_mask(scan)
+        auto = self._scan_auto(scan) if scan.get("auto_use", True) else None
+        if auto is not None:      # the detected layer counts in either mode: red, or cut out of green
+            mask = (np.where((mask > 0) & (auto == 0), 255, 0) if self._scan_mask_includes(scan)
+                    else np.where((mask > 0) | (auto > 0), 255, 0)).astype(np.uint8)
         scale = min(1.0, 1800 / max(mask.shape))
         size = (max(1, round(mask.shape[1] * scale)), max(1, round(mask.shape[0] * scale)))
         small = cv2.resize(mask, size, interpolation=cv2.INTER_AREA) if scale < 1.0 else mask
@@ -4026,11 +4063,24 @@ class MainWindow(QMainWindow):
         try:
             if side == "scan":
                 previous = ("scan", self._exclusion_snapshot(scan))
+                radius = radius or self.result_view.brush_radius
                 changed = engine.edit_reference_exclusion(self._scan_mask(scan), points, kind,
-                                                          radius or self.result_view.brush_radius, None)
+                                                          radius, None)
                 saved = self.project.set_scan_exclusion(scan, changed)
                 if saved:
                     self._remember_scan_mask(scan, changed)
+                # What the user takes out of the red (exclude mode) or puts into the green
+                # (include mode) must also leave the detected layer, which is excluded as well.
+                auto = self._scan_auto(scan) if scan.get("auto_use", True) else None
+                removing = (kind == "erase") != (scan.get("mask_mode", "exclude") == "include")
+                if auto is not None and removing:
+                    covered = engine.edit_reference_exclusion(
+                        np.zeros(auto.shape, np.uint8), points, "paint" if kind == "erase" else kind,
+                        radius, None) > 0
+                    if covered[auto > 0].any():
+                        trimmed = auto.copy()
+                        trimmed[covered] = 0
+                        saved = self.project.set_scan_auto_mask(scan, trimmed) or saved
             else:
                 previous = ("ref", self._exclusion_snapshot(ref))
                 changed = engine.edit_reference_exclusion(self._reference_mask(ref), points, kind,
@@ -4055,7 +4105,8 @@ class MainWindow(QMainWindow):
             return
         ref, scan = self._current_ref(), self._current_scan()
         side = self._mask_side          # only the mask of the selected tab is cleared
-        if not (scan if side == "scan" else ref).get("exclude_mask"):
+        if not ((scan if side == "scan" else ref).get("exclude_mask")
+                or (side == "scan" and scan.get("auto_mask"))):
             return
         try:
             self.reference_view.cancel_current_action()
@@ -4068,10 +4119,13 @@ class MainWindow(QMainWindow):
                 if self.project.set_reference_exclusion(ref, np.zeros((height, width), np.uint8)):
                     undo.append(previous)
                     cleared = True
-            if side == "scan" and scan.get("exclude_mask"):
+            if side == "scan" and (scan.get("exclude_mask") or scan.get("auto_mask")):
                 previous = ("scan", self._exclusion_snapshot(scan))
                 width, height = engine.validate_image(scan["path"])
-                if self.project.set_scan_exclusion(scan, np.zeros((height, width), np.uint8)):
+                empty = np.zeros((height, width), np.uint8)
+                changed = self.project.set_scan_exclusion(scan, empty)
+                changed = self.project.set_scan_auto_mask(scan, empty) or changed
+                if changed:
                     undo.append(previous)
                     cleared = True
             if cleared:
@@ -4091,7 +4145,7 @@ class MainWindow(QMainWindow):
         side, snapshot = source[-1]
         owner = self._current_scan() if side == "scan" else self._current_ref()
         restored = dict(owner)
-        for key in ("exclude_mask", "exclude_mask_digest"):
+        for key in ("exclude_mask", "exclude_mask_digest", "auto_mask", "auto_mask_digest"):
             restored.pop(key, None)
         restored.update(snapshot)
         try:
@@ -4102,6 +4156,10 @@ class MainWindow(QMainWindow):
                 mask = self._scan_mask(restored)
                 self.project.set_scan_exclusion(owner, mask)
                 self._remember_scan_mask(owner, mask)
+                layer = self._scan_auto(restored)
+                width, height = engine.validate_image(owner["path"])
+                self.project.set_scan_auto_mask(owner, layer if layer is not None
+                                                else np.zeros((height, width), np.uint8))
             else:
                 mask = self._reference_mask(restored)
                 self.project.set_reference_exclusion(owner, mask)
@@ -4123,16 +4181,20 @@ class MainWindow(QMainWindow):
         scan = self._current_scan() if self.project else None
         visible = self.show_exclusions.isChecked()
         passive = None
-        if scan is not None and scan.get("exclude_mask") and not self.edit_exclusions.isChecked():
-            key = self._scan_mask_key(scan)
+        if self._has_scan_mask(scan) and not self.edit_exclusions.isChecked():
+            key = (self._scan_mask_key(scan), scan.get("auto_mask_digest"), scan.get("auto_use", True),
+                   scan.get("mask_mode"))
             if self._passive_cache[0] != key:
                 try:
                     self._passive_cache = (key, self._scan_mask_preview(scan))
                 except Exception:
                     self._passive_cache = (key, None)
             passive = self._passive_cache[1]
-        include = bool(scan) and scan.get("mask_mode", "exclude") == "include"
-        self.result_view.set_passive_mask(passive, (60, 200, 90) if include else (255, 100, 70), visible)
+        self.result_view.set_passive_mask(passive, self._scan_overlay_color(scan), visible)
+        blocked = self.auto_use_check.blockSignals(True)
+        self.auto_use_check.setChecked(bool(scan.get("auto_use", True)) if scan else True)
+        self.auto_use_check.blockSignals(blocked)
+        self.auto_use_check.setEnabled(bool(scan and scan["refs"]) and not (self.task and self.task.isRunning()))
         points = None
         if scan is not None and scan["refs"] and scan["path"] and self.show_points.isChecked():
             try:
@@ -4164,6 +4226,15 @@ class MainWindow(QMainWindow):
             for scan in self.project.data["scans"]:
                 if self._scan_needs_detection(scan):
                     self._queue_prepare(scan)
+
+    def _auto_use_toggled(self, checked):
+        scan = self._current_scan() if self.project else None
+        if scan is None or self._building:
+            return
+        if self.project.set_scan_auto_use(scan, checked):
+            self._after_exclusion_edit(scan, automatic=True)
+            self._queue_prepare_soon(scan)
+            self._refresh_exclusion_overlay()
 
     def _prepare_busy(self):
         return bool(self._prepare_queue or self._prepare_active)
@@ -4261,27 +4332,22 @@ class MainWindow(QMainWindow):
         self._prepare_failed.pop(scan_id, None)
         if detect:
             scan["auto_masked"] = True
-            mismatch = payload["mismatch"]
-            if mismatch is not None and mismatch.any():
-                try:
-                    existing = engine.load_scan_mask(directory, scan)
-                    mask, mode = engine.merge_auto_mask(
-                        existing, scan.get("mask_mode", "exclude"), mismatch,
-                        engine.validate_image(scan["path"]))
-                    scan["mask_mode"] = mode
-                    if self.project.set_scan_exclusion(scan, mask):
-                        self._remember_scan_mask(scan, mask)
+            try:
+                width, height = engine.validate_image(scan["path"])
+                mismatch = payload["mismatch"]
+                layer = (engine.auto_mask_layer(mismatch, (width, height)) if mismatch is not None
+                         else np.zeros((height, width), np.uint8))
+                if self.project.set_scan_auto_mask(scan, layer):
+                    if scan.get("auto_use", True):
                         self._after_exclusion_edit(scan, automatic=True)
                         self.status.setText(
                             f"Marked content that differs from the reference in {Path(scan['path']).name}; "
                             "erase what should be used")
-                        self._queue_prepare(scan, False)        # samples for the new mask
-                    else:
-                        self.project.save()
-                except Exception as exc:
-                    self._error(str(exc))
-            else:
-                self.project.save()
+                        self._queue_prepare(scan, False)        # samples without those areas
+                else:
+                    self.project.save()
+            except Exception as exc:
+                self._error(str(exc))
         else:
             self.status.setText(f"Prepared {Path(scan['path']).name}")
         if self._current_scan() is scan:
@@ -4307,8 +4373,9 @@ class MainWindow(QMainWindow):
         enabled = bool(ref and Path(ref["path"]).exists() and not (self.task and self.task.isRunning()))
         self.edit_exclusions.setEnabled(enabled)
         scan_now = self._current_scan()
-        self.clear_exclusions.setEnabled(enabled and bool(ref.get("exclude_mask")
-                                                           or (scan_now and scan_now.get("exclude_mask"))))
+        self.clear_exclusions.setEnabled(enabled and bool(
+            ref.get("exclude_mask") or (scan_now and (scan_now.get("exclude_mask")
+                                                      or scan_now.get("auto_mask")))))
         self._update_mask_mode_ui()
         if not enabled and self.edit_exclusions.isChecked():
             self.edit_exclusions.setChecked(False)

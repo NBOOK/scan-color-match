@@ -264,6 +264,69 @@ class Project:
             raise
         return True
 
+    def set_scan_auto_mask(self, scan: dict, mask) -> bool:
+        """Commit the detected, scan-coordinate layer of content the reference lacks.
+
+        It lives apart from the painted mask so it can be switched off for one scan
+        (``auto_use``) and recomputed without touching what the user painted.
+        """
+        import numpy as np
+        from PIL import Image
+        with Image.open(scan["path"]) as image:
+            expected = (image.height, image.width)
+        mask = np.asarray(mask)
+        if mask.shape != expected:
+            raise ValueError("Auto mask size differs from the scan")
+        previous = {key: scan[key] for key in ("auto_mask", "auto_mask_digest") if key in scan}
+        replacement = {}
+        if np.any(mask):
+            buffer = io.BytesIO()
+            Image.fromarray(np.where(mask > 0, 255, 0).astype(np.uint8), "L").save(buffer, format="PNG")
+            contents = buffer.getvalue()
+            digest = hashlib.sha256(contents).hexdigest()
+            relative = f"assets/scan-auto-masks/{scan['id']}-{digest}.png"
+            target = self.directory / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                temporary = target.with_suffix(".tmp")
+                temporary.write_bytes(contents)
+                os.replace(temporary, target)
+            replacement = {"auto_mask": relative, "auto_mask_digest": digest}
+        if replacement == previous:
+            return False
+        for key in ("auto_mask", "auto_mask_digest"):
+            scan.pop(key, None)
+        scan.update(replacement)
+        revision = self.data["calibration_revision"]
+        try:
+            if scan.get("auto_use", True):
+                self.invalidate()
+            else:
+                self.save()
+        except Exception:
+            for key in ("auto_mask", "auto_mask_digest"):
+                scan.pop(key, None)
+            scan.update(previous)
+            self.data["calibration_revision"] = revision
+            raise
+        return True
+
+    def set_scan_auto_use(self, scan: dict, use: bool) -> bool:
+        """Whether this scan's detected layer is applied (it is kept either way)."""
+        if scan.get("auto_use", True) == bool(use):
+            return False
+        scan["auto_use"] = bool(use)
+        if scan.get("auto_mask"):
+            self.invalidate()
+        else:
+            self.save()
+        return True
+
+    def scan_auto_signature(self, scan: dict):
+        if not scan.get("auto_mask") or not scan.get("auto_use", True):
+            return None
+        return (scan["auto_mask"], scan.get("auto_mask_digest"))
+
     def run_dir(self) -> Path | None:
         run = self.data.get("active_run")
         return self.directory / "cache" / "runs" / run["id"] if run else None
@@ -283,6 +346,7 @@ class Project:
             **({"follow": scan.get("follow")} if scan["mode"] == "follow" else {}),
             "include_shared": scan.get("include_shared", False),
             **({"exclude_mask": self.scan_exclusion_signature(scan)} if scan.get("exclude_mask") else {}),
+            **({"auto_mask": self.scan_auto_signature(scan)} if self.scan_auto_signature(scan) else {}),
             "refs": [{"id": ref["id"], "path": ref["path"],
                       "enabled": ref.get("enabled", True),
                       **({"exclude_mask": self.exclusion_signature(ref)}
