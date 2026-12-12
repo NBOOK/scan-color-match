@@ -393,9 +393,30 @@ def alignment_signature(scan: dict, ref: dict) -> str:
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
+def _alignment_for(ms, directory: Path, scan: dict, ref: dict, scan_rgb, ref_rgb, signature=None):
+    """The homography of a pair, from the project's alignment cache when its inputs are unchanged."""
+    signature = signature or alignment_signature(scan, ref)
+    path = Path(directory) / "cache" / "alignments" / f"{ref['id']}-{signature}.npz"
+    if path.exists():
+        try:
+            with np.load(path) as data:
+                return (data["homography"], int(data["matches"]), int(data["inliers"]),
+                        float(data["ratio"]), True)
+        except Exception:
+            pass
+    homography, matches, inliers, ratio = _align(ms, scan_rgb, ref_rgb)
+    if matches >= 40 and inliers >= 25 and ratio >= .25:     # weak alignments are never kept
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.stem + "-tmp.npz")
+        np.savez(temporary, homography=homography, matches=matches, inliers=inliers, ratio=ratio)
+        replace_file(temporary, path)
+    return homography, matches, inliers, ratio, False
+
+
 MISMATCH_FLOOR = 10.0     # ΔE76 a pixel must differ by, after the colour fit, to be called different content
 MISMATCH_SPREAD = 4.0     # ...and this many robust standard deviations above the typical residual
-MISMATCH_VOTE = .25       # share of the neighbourhood that must differ for the area to count
+MISMATCH_VOTE = .5        # share of the flat pixels around that must differ for the area to count
+MISMATCH_EVIDENCE = .15   # ...and the share of the neighbourhood that has to be flat to say anything
 
 
 def _delta_e_map(left: np.ndarray, right: np.ndarray) -> np.ndarray:
@@ -428,10 +449,14 @@ def _mismatch_mask(ms, scan, reference, valid, candidate):
         if np.count_nonzero(keep) < 1000:
             return None
     height, width = valid.shape
+    # Only flat pixels vote: along lines and edges a hair of misregistration already
+    # looks like a different colour, which says nothing about the content.
     different = (_delta_e_map(ms.apply_mapping(scan, mapping), reference)
-                 .reshape(height, width) > threshold) & valid
+                 .reshape(height, width) > threshold) & candidate
     window = max(5, round(max(height, width) / 150)) | 1
-    region = cv2.blur(different.astype(np.float32), (window, window)) > MISMATCH_VOTE
+    evidence = cv2.blur(candidate.astype(np.float32), (window, window))
+    votes = cv2.blur(different.astype(np.float32), (window, window))
+    region = (evidence > MISMATCH_EVIDENCE) & (votes > MISMATCH_VOTE * evidence)
     radius = max(3, round(max(height, width) / 250))
     grown = cv2.dilate(region.astype(np.uint8),
                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)))
@@ -439,7 +464,7 @@ def _mismatch_mask(ms, scan, reference, valid, candidate):
 
 
 def _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
-                  exclude_mask=None, scan_exclude=None):
+                  exclude_mask=None, scan_exclude=None, detect=True):
     height, width = scan_rgb.shape[:2]
     scale = min(0.32, 1700.0 / max(height, width))
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
@@ -470,7 +495,7 @@ def _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
             raise ValueError("Too few reliable color samples inside the reference sampling mask; "
                              "enlarge the included area or reduce the exclusions")
         raise ValueError("Too few reliable flat-color samples")
-    mismatch = _mismatch_mask(ms, scan, reference, valid, candidate)
+    mismatch = _mismatch_mask(ms, scan, reference, valid, candidate) if detect else None
     if mismatch is not None:
         trial_valid = valid & ~mismatch
         trial_candidate = trial_valid & (edge <= limit)
@@ -1229,15 +1254,114 @@ def _advance_passes(ms, scan, run_dir, target, metric, shared_mapping, cancel, w
     return updates
 
 
-def _save_mismatch(path: Path, mask: np.ndarray) -> None:
-    """Auto-detected different content, at the working resolution of the scan, for display."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not mask.any():
-        path.unlink(missing_ok=True)
-        return
-    temporary = path.with_name(path.stem + ".tmp" + path.suffix)
-    Image.fromarray(mask.astype(np.uint8) * 255, "L").save(temporary, compress_level=4)
-    replace_file(temporary, path)
+def restricts_colors(scan: dict, refs: list[dict]) -> bool:
+    """True when an include-mode mask limits which colours can be sampled.
+
+    Only then can the LUT be asked about colours it never saw, so only then it is
+    faded out away from the sampled colours (guarded). An exclusion mask just
+    removes some areas; the page still carries its colours.
+    """
+    return (any(ref.get("exclude_mask") and reference_mask_mode(ref) == "include" for ref in refs)
+            or bool(scan.get("exclude_mask") and scan.get("mask_mode", "exclude") == "include"))
+
+
+def prepare_signature(project, scan: dict) -> str:
+    """Everything the prepared step of a scan depends on."""
+    refs = []
+    for ref in scan["refs"]:
+        entry = {"id": ref["id"], "enabled": ref.get("enabled", True),
+                 "mask": project.exclusion_signature(ref)}
+        try:
+            entry["align"] = alignment_signature(scan, ref)
+        except OSError:
+            entry["align"] = None
+        refs.append(entry)
+    payload = {"path": scan["path"], "mask": project.scan_exclusion_signature(scan), "refs": refs}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _prepared_path(directory: Path, scan_id: str) -> Path:
+    return Path(directory) / "cache" / "prepare" / f"{scan_id}.npz"
+
+
+def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: bool,
+                 signature: str) -> dict:
+    """Step one for a scan: align its references, find content they lack, pick the samples.
+
+    Alignments are cached in the project, so later runs and re-picks reuse them. The
+    picked sample positions are saved (with ``signature``) so they can be shown; they are
+    the very pixels a run samples while the inputs stay the same.
+    """
+    ms = _matcher()
+    directory = Path(directory)
+    scan_rgb, scan_alpha, _ = load_image(scan["path"])
+    references, points, mismatches, shape = {}, [], [], None
+    for ref in scan["refs"]:
+        _check_cancel(cancel)
+        if not ref.get("enabled", True) or not Path(ref["path"]).exists():
+            continue
+        try:
+            ref_rgb, ref_alpha, _ = load_image(ref["path"])
+            homography, matches, inliers, ratio, reused = _alignment_for(
+                ms, directory, scan, ref, scan_rgb, ref_rgb)
+            if matches < 40 or inliers < 25 or ratio < .25:
+                raise ValueError(f"Weak alignment: {inliers}/{matches} inliers")
+            work = _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
+                                 load_reference_exclusion(directory, ref),
+                                 load_scan_exclusion(directory, scan), detect=detect)
+            del ref_rgb, ref_alpha
+            indexes = np.flatnonzero(work["candidate"])
+            rng = np.random.default_rng(int(ref["id"][:8], 16))
+            indexes = indexes[_stratified_choice(work["scan"].reshape(-1, 3)[indexes], 30000, rng)]
+            points.append(indexes)
+            if detect:
+                mismatches.append(work["mismatch"])
+            shape = work["scan"].shape[:2]
+            references[ref["id"]] = {"status": "aligned", "alignment_reused": reused,
+                                     "sample_pixels": int(len(indexes))}
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            references[ref["id"]] = {"status": "failed", "error": str(exc)}
+    result = {"references": references, "shape": shape,
+              "mismatch": np.logical_or.reduce(mismatches) if mismatches else None}
+    if points:
+        path = _prepared_path(directory, scan["id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.stem + "-tmp.npz")
+        np.savez(temporary, signature=np.array(signature), shape=np.array(shape),
+                 points=np.unique(np.concatenate(points)).astype(np.int32))
+        replace_file(temporary, path)
+    return result
+
+
+def load_prepared_points(directory: Path, scan_id: str, signature: str):
+    """(shape, flat positions) of the saved sample points, if they match ``signature``."""
+    path = _prepared_path(directory, scan_id)
+    if not path.exists():
+        return None
+    try:
+        with np.load(path) as data:
+            if str(data["signature"]) != signature:
+                return None
+            return tuple(int(value) for value in data["shape"]), data["points"]
+    except Exception:
+        return None
+
+
+def merge_auto_mask(existing, mode: str, mismatch: np.ndarray, size: tuple[int, int]):
+    """Fold detected different content into a scan's painted mask: ``(mask, mode)``.
+
+    Exclude mode adds it as painted pixels; include mode cuts it out of the painted
+    area. Without a painted mask there is nothing to cut from, so it becomes an
+    exclusion mask. ``size`` is the scan's (width, height).
+    """
+    detected = cv2.resize(mismatch.astype(np.uint8) * 255, size, interpolation=cv2.INTER_LINEAR) > 127
+    if existing is None or not np.any(existing):
+        return np.where(detected, 255, 0).astype(np.uint8), "exclude"
+    painted = existing > 0
+    merged = painted & ~detected if mode == "include" else painted | detected
+    return np.where(merged, 255, 0).astype(np.uint8), mode
 
 
 def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
@@ -1267,12 +1391,14 @@ def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
                 matches, inliers = earlier["matches"], earlier["inliers"]
                 ratio = earlier["inlier_ratio"]
             else:
-                homography, matches, inliers, ratio = _align(ms, scan_rgb, ref_rgb)
+                homography, matches, inliers, ratio, reused = _alignment_for(
+                    ms, run_dir.parents[2], scan, ref, scan_rgb, ref_rgb, signature)
             if matches < 40 or inliers < 25 or ratio < .25:
                 raise ValueError(f"Weak alignment: {inliers}/{matches} inliers")
             work = _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
                                  load_reference_exclusion(run_dir.parents[2], ref),
-                                 load_scan_exclusion(run_dir.parents[2], scan))
+                                 load_scan_exclusion(run_dir.parents[2], scan),
+                                 detect=not scan.get("auto_masked"))
             del ref_rgb, ref_alpha
             indexes = np.flatnonzero(work["candidate"])
             rng = np.random.default_rng(int(ref["id"][:8], 16))
@@ -1305,11 +1431,8 @@ def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
             ref_done()
     del scan_rgb, scan_alpha
     group = None
-    if works:
-        different = np.logical_or.reduce([work["mismatch"] for work in works])
-        _save_mismatch(run_dir / "mismatch" / f"{scan['id']}.png", different)
     if successful:
-        guarded = any(ref.get("exclude_mask") for ref in successful) or bool(scan.get("exclude_mask"))
+        guarded = restricts_colors(scan, successful)
         plan = _sample_plan(ref_samples, int(scan["id"][:8], 16))
         _save_work(run_dir, scan["id"], works, [ref["id"] for ref in successful], plan, guarded)
         group = (works[0]["scan"].reshape(-1, 3)[plan[0]], plan[1], plan[2], guarded)
@@ -1497,7 +1620,7 @@ def _run_project_parallel(data: dict, directory: Path, cancel: threading.Event, 
     metric, default_passes = fit_settings(data)
     run_id = uuid.uuid4().hex[:12]
     run_dir = directory / "cache" / "runs" / run_id
-    for name in ("base", "lut", "align", "reference-preview", "work", "passes", "evaluation", "mismatch"):
+    for name in ("base", "lut", "align", "reference-preview", "work", "passes", "evaluation"):
         (run_dir / name).mkdir(parents=True, exist_ok=True)
     all_scans = [scan for scan in data["scans"] if scan["path"]]
     if not all_scans:

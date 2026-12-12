@@ -1238,10 +1238,13 @@ class ImageView(QGraphicsView):
         self.mask_item.setZValue(5)
         self.mask_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.scene().addItem(self.mask_item)
-        self.auto_item = QGraphicsPixmapItem()   # areas the run found to differ from the reference
-        self.auto_item.setZValue(4.9)
-        self.auto_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
-        self.scene().addItem(self.auto_item)
+        self.passive_item = QGraphicsPixmapItem()   # the scan's sampling mask while not editing it
+        self.passive_item.setZValue(4.9)
+        self.passive_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self.scene().addItem(self.passive_item)
+        self.points_item = QGraphicsPixmapItem()    # where the samples of the LUT fit are
+        self.points_item.setZValue(4.95)
+        self.scene().addItem(self.points_item)
         self.mask_display_item = QGraphicsPixmapItem()
         self.mask_display_item.setZValue(5.5)
         self.mask_display_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
@@ -1605,17 +1608,32 @@ class ImageView(QGraphicsView):
         self.mask_item.setVisible(not self._compare and self.show_mask and not self.view_mask)
         self.mask_display_item.setVisible(not self._compare and self.view_mask)
 
-    def set_auto_exclusion(self, mask: np.ndarray | None, visible: bool):
-        """Tint the areas a run left out of sampling by itself (same coordinates as the image)."""
+    def set_passive_mask(self, mask: np.ndarray | None, color, visible: bool):
+        """Tint a mask that is only shown, not edited (same coordinates as the image)."""
         if mask is None or not visible or self.source_size == (0, 0):
-            self.auto_item.setPixmap(QPixmap())
+            self.passive_item.setPixmap(QPixmap())
             return
         rgba = np.zeros((*mask.shape, 4), dtype=np.uint8)
-        rgba[:, :, :3] = (255, 190, 0)
+        rgba[:, :, :3] = color
         rgba[:, :, 3] = mask // 3
-        self.auto_item.setPixmap(_pixmap_from_array(rgba))
-        self.auto_item.setTransform(QTransform.fromScale(
+        self.passive_item.setPixmap(_pixmap_from_array(rgba))
+        self.passive_item.setTransform(QTransform.fromScale(
             self.source_size[0] / mask.shape[1], self.source_size[1] / mask.shape[0]))
+
+    def set_sample_points(self, shape, points, visible: bool):
+        """Draw the sample pixels (flat positions in a ``shape`` = (height, width) grid)."""
+        if points is None or not visible or self.source_size == (0, 0):
+            self.points_item.setPixmap(QPixmap())
+            return
+        canvas = np.zeros(shape[0] * shape[1], np.uint8)
+        canvas[points] = 255
+        canvas = cv2.dilate(canvas.reshape(shape), np.ones((3, 3), np.uint8))
+        rgba = np.zeros((*shape, 4), dtype=np.uint8)
+        rgba[:, :, :3] = (0, 190, 255)
+        rgba[:, :, 3] = canvas * 220 // 255
+        self.points_item.setPixmap(_pixmap_from_array(rgba))
+        self.points_item.setTransform(QTransform.fromScale(
+            self.source_size[0] / shape[1], self.source_size[1] / shape[0]))
 
     def set_show_mask(self, visible: bool):
         self.show_mask = visible
@@ -2630,7 +2648,16 @@ class MainWindow(QMainWindow):
         self._reference_masks = {}
         self._reference_mask_failures = set()
         self._reference_transform = None
-        self._auto_mask_cache = (None, None)
+        self._passive_cache = (None, None)
+        self._prepare_queue = []          # [scan id, whether to look for different content]
+        self._prepare_active = None
+        self._prepare_cancels = {}
+        self._prepare_failed = {}         # scan id -> signature of the inputs that failed
+        self._prepare_soon = set()
+        self._run_after_prepare = False
+        self._prepare_timer = QTimer(self)
+        self._prepare_timer.setSingleShot(True)
+        self._prepare_timer.timeout.connect(self._flush_prepare_soon)
         self._alignment_view_inputs = {}
         self._build_ui()
         self._build_menus()
@@ -3014,6 +3041,10 @@ class MainWindow(QMainWindow):
         self.show_exclusions.setChecked(True)
         self.show_exclusions.toggled.connect(self._refresh_exclusion_overlay)
         mask_mode_row.addWidget(self.show_exclusions)
+        self.show_points = QCheckBox("Show sample points")
+        self.show_points.setToolTip("Mark the pixels the LUT is fitted on, in both previews")
+        self.show_points.toggled.connect(self._refresh_exclusion_overlay)
+        mask_mode_row.addWidget(self.show_points)
         controls.addLayout(mask_mode_row)
         exclusion_row = QHBoxLayout()
         self.edit_exclusions = self._button("Edit Mask", None, exclusion_row)
@@ -3350,6 +3381,7 @@ class MainWindow(QMainWindow):
         scan = self._current_scan()
         was_current = self.project.is_current()
         scan["path"] = valid[0]
+        scan.pop("auto_masked", None)
         scan["local_output"] = None
         scan.pop("previous_result_run", None)
         scan["local_dirty"] = bool(scan["layers"])
@@ -3358,6 +3390,7 @@ class MainWindow(QMainWindow):
         self._refresh()
         if not updated:
             self.status.setText("Scan replaced. Run Color Match to update the result")
+        self._queue_prepare(scan)
 
     def _reference_view_dropped(self, paths):
         scan = self._current_scan()
@@ -3380,9 +3413,11 @@ class MainWindow(QMainWindow):
         self.edit_exclusions.setChecked(False)
         self._alignment_view_inputs.pop(self._exclusion_key(), None)
         scan["local_dirty"] = bool(scan["layers"])
+        scan.pop("auto_masked", None)      # new content to compare: look for differences again
         self.project.invalidate()
         self._refresh()
         self.status.setText("Reference replaced. Run Color Match to update the result")
+        self._queue_prepare(scan)
 
     def clear_scan(self):
         scan = self._current_scan()
@@ -3406,6 +3441,7 @@ class MainWindow(QMainWindow):
             self.project.invalidate()
             self._refresh()
             self.status.setText(f"Added {len(valid)} reference(s)")
+            self._queue_prepare(scan)
 
     def batch_import(self):
         if self.project is None:
@@ -3439,6 +3475,8 @@ class MainWindow(QMainWindow):
             self.project.invalidate()
             self._refresh()
             self.status.setText(f"Imported {len(added)} image pair(s)")
+            for card in added:
+                self._queue_prepare(card)
 
     def _browse_references(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Choose references", "", IMAGE_FILTER)
@@ -3711,6 +3749,9 @@ class MainWindow(QMainWindow):
                 name = Path(other["path"]).name if other["path"] else ""
                 add(modes, tr(f"Use #{number} {name} LUT"), f"follow:{other['id']}")
         menu.addSeparator()
+        redetect = menu.addAction(tr("Re-detect different content"))
+        redetect.setEnabled(any(scan["refs"] for scan in scans))
+        redetect.triggered.connect(lambda: self._redetect(scans))
         menu.addAction(tr("Delete")).triggered.connect(self.remove_selected_scans)
         menu.exec(self.scan_list.viewport().mapToGlobal(position))
 
@@ -3936,8 +3977,8 @@ class MainWindow(QMainWindow):
         small = cv2.resize(mask, size, interpolation=cv2.INTER_AREA) if scale < 1.0 else mask
         return np.where(small > 0, 255, 0).astype(np.uint8)
 
-    def _after_exclusion_edit(self):
-        scan = self._current_scan()
+    def _after_exclusion_edit(self, scan=None, automatic=False):
+        scan = scan or self._current_scan()
         scan["evaluation"] = None
         scan["local_dirty"] = bool(scan["layers"])
         for layer in scan["layers"]:
@@ -3953,7 +3994,9 @@ class MainWindow(QMainWindow):
         self._refresh_color_metrics()
         self._update_edit_menu()
         self.view_info.setText("Out of date · sampling mask changed · rerun needed")
-        self.status.setText("Sampling mask saved. Run Color Match to update the LUT and corrections")
+        if not automatic:
+            self.status.setText("Sampling mask saved. Run Color Match to update the LUT and corrections")
+            self._queue_prepare_soon(scan)
 
     def _edit_exclusion(self, points, kind, side="ref", radius=None):
         """Edit the reference's mask (``side="ref"``) or the scan's own (``side="scan"``)."""
@@ -4056,27 +4099,176 @@ class MainWindow(QMainWindow):
     def _refresh_exclusion_overlay(self, *_):
         self._refresh_exclusion_overlay_inner()
         self._sync_scan_view()
-        self._refresh_auto_exclusion()
+        self._refresh_scan_overlays()
 
-    def _auto_exclusion_mask(self):
-        """The areas the last run excluded by itself for the current scan, if any."""
-        scan = self._current_scan()
-        run = self.project.run_dir() if self.project else None
-        path = run / "mismatch" / f"{scan['id']}.png" if run and scan else None
-        if path is None or not path.exists():
-            return None
-        stamp = (str(path), path.stat().st_mtime_ns)
-        if self._auto_mask_cache[0] != stamp:
-            self._auto_mask_cache = (stamp, cv2.imread(str(path), cv2.IMREAD_GRAYSCALE))
-        return self._auto_mask_cache[1]
-
-    def _refresh_auto_exclusion(self):
-        mask = self._auto_exclusion_mask()
+    def _refresh_scan_overlays(self):
+        """The scan's mask while it is not being edited, and the sample points if asked for."""
+        scan = self._current_scan() if self.project else None
         visible = self.show_exclusions.isChecked()
-        self.result_view.set_auto_exclusion(mask, visible)
-        # An aligned reference shares the scan's coordinates; an unaligned one does not.
-        self.reference_view.set_auto_exclusion(
-            mask if self._reference_transform is not None else None, visible)
+        passive = None
+        if scan is not None and scan.get("exclude_mask") and not self.edit_exclusions.isChecked():
+            key = self._scan_mask_key(scan)
+            if self._passive_cache[0] != key:
+                try:
+                    self._passive_cache = (key, self._scan_mask_preview(scan))
+                except Exception:
+                    self._passive_cache = (key, None)
+            passive = self._passive_cache[1]
+        include = bool(scan) and scan.get("mask_mode", "exclude") == "include"
+        self.result_view.set_passive_mask(passive, (60, 200, 90) if include else (255, 100, 70), visible)
+        points = None
+        if scan is not None and scan["refs"] and scan["path"] and self.show_points.isChecked():
+            try:
+                signature = engine.prepare_signature(self.project, scan)
+            except OSError:
+                signature = None
+            points = engine.load_prepared_points(self.project.directory, scan["id"], signature) \
+                if signature else None
+            if points is None and signature and self._prepare_failed.get(scan["id"]) != signature:
+                self._queue_prepare(scan)
+        shape, flat = points if points else (None, None)
+        self.result_view.set_sample_points(shape, flat, points is not None)
+        self.reference_view.set_sample_points(
+            shape, flat, points is not None and self._reference_transform is not None)
+
+    # -- step one: align, find content the reference lacks, pick the samples ----------------
+
+    def _scan_needs_detection(self, scan):
+        return bool(scan["refs"] and scan["path"] and not scan.get("auto_masked")
+                    and any(ref.get("enabled", True) for ref in scan["refs"]))
+
+    def _prepare_busy(self):
+        return bool(self._prepare_queue or self._prepare_active)
+
+    def _queue_prepare(self, scan, detect=None):
+        """Prepare ``scan`` in the background (one scan at a time, never during a run)."""
+        if not self.project or not scan or not scan["refs"] or not scan["path"]:
+            return
+        detect = self._scan_needs_detection(scan) if detect is None else detect
+        for entry in self._prepare_queue:
+            if entry[0] == scan["id"]:
+                entry[1] = entry[1] or detect
+                break
+        else:
+            self._prepare_queue.append([scan["id"], detect])
+        if self._prepare_active == scan["id"]:
+            self._prepare_cancels[scan["id"]].set()     # its inputs changed: start over
+        self._prepare_next()
+
+    def _queue_prepare_soon(self, scan):
+        self._prepare_soon.add(scan["id"])
+        self._prepare_timer.start(1500)
+
+    def _flush_prepare_soon(self):
+        if not self.project:
+            return
+        ids, self._prepare_soon = self._prepare_soon, set()
+        for scan in self.project.data["scans"]:
+            if scan["id"] in ids:
+                self._queue_prepare(scan, False if scan.get("auto_masked") else None)
+
+    def _prepare_next(self):
+        if self._prepare_active or not self._prepare_queue or not self.project:
+            return
+        if self.task and self.task.isRunning():
+            return
+        scan_id, detect = self._prepare_queue.pop(0)
+        scan = next((item for item in self.project.data["scans"] if item["id"] == scan_id), None)
+        if scan is None or not scan["refs"] or not scan["path"]:
+            self._prepare_next()
+            return
+        try:
+            signature = engine.prepare_signature(self.project, scan)
+        except OSError:
+            self._prepare_next()
+            return
+        snapshot, directory = copy.deepcopy(scan), self.project.directory
+        cancel = threading.Event()
+        self._prepare_cancels[scan_id] = cancel
+        self._prepare_active = scan_id
+        self.status.setText(f"Preparing {Path(scan['path']).name}: aligning, comparing, sampling...")
+
+        def job():
+            try:
+                return "ok", engine.prepare_scan(snapshot, directory, cancel, detect, signature)
+            except InterruptedError:
+                return "cancelled", None
+            except Exception as exc:
+                return "error", str(exc)
+
+        def done(outcome):
+            self._prepare_active = None
+            self._prepare_cancels.pop(scan_id, None)
+            try:
+                self._prepare_apply(scan_id, detect, signature, directory, outcome)
+            finally:
+                self._prepare_next()
+                self._start_run_if_prepared()
+
+        self._in_background(("prepare", scan_id), job, done)
+
+    def _prepare_apply(self, scan_id, detect, signature, directory, outcome):
+        status, payload = outcome
+        if not self.project or self.project.directory != directory:
+            return
+        scan = next((item for item in self.project.data["scans"] if item["id"] == scan_id), None)
+        if scan is None or status == "cancelled":
+            return
+        try:
+            now = engine.prepare_signature(self.project, scan)
+        except OSError:
+            return
+        if status == "error":
+            self._prepare_failed[scan_id] = now
+            self.status.setText(f"Could not prepare {Path(scan['path']).name}: {payload}")
+            return
+        if now != signature:          # edited while it ran: the result is for other inputs
+            self._queue_prepare(scan, detect)
+            return
+        if not any(info.get("status") == "aligned" for info in payload["references"].values()):
+            self._prepare_failed[scan_id] = now
+            errors = "; ".join(info.get("error", "") for info in payload["references"].values())
+            self.status.setText(f"Could not prepare {Path(scan['path']).name}: {errors}")
+            return
+        self._prepare_failed.pop(scan_id, None)
+        if detect:
+            scan["auto_masked"] = True
+            mismatch = payload["mismatch"]
+            if mismatch is not None and mismatch.any():
+                try:
+                    existing = engine.load_scan_mask(directory, scan)
+                    mask, mode = engine.merge_auto_mask(
+                        existing, scan.get("mask_mode", "exclude"), mismatch,
+                        engine.validate_image(scan["path"]))
+                    scan["mask_mode"] = mode
+                    if self.project.set_scan_exclusion(scan, mask):
+                        self._remember_scan_mask(scan, mask)
+                        self._after_exclusion_edit(scan, automatic=True)
+                        self.status.setText(
+                            f"Marked content that differs from the reference in {Path(scan['path']).name}; "
+                            "erase what should be used")
+                        self._queue_prepare(scan, False)        # samples for the new mask
+                    else:
+                        self.project.save()
+                except Exception as exc:
+                    self._error(str(exc))
+            else:
+                self.project.save()
+        else:
+            self.status.setText(f"Prepared {Path(scan['path']).name}")
+        if self._current_scan() is scan:
+            self._refresh_exclusion_overlay()
+
+    def _start_run_if_prepared(self):
+        if self._run_after_prepare and not self._prepare_busy() and not (self.task and self.task.isRunning()):
+            self._run_after_prepare = False
+            self.run_match()
+
+    def _redetect(self, scans):
+        for scan in scans:
+            if scan["refs"] and scan["path"]:
+                scan.pop("auto_masked", None)
+                self._queue_prepare(scan, True)
 
     def _refresh_exclusion_overlay_inner(self):
         key = self._exclusion_key()
@@ -5832,6 +6024,13 @@ class MainWindow(QMainWindow):
         else:
             self._refresh_color_metrics()
             self._refresh_exclusion_overlay()
+            self._prepare_next()
+
+    def _safe_prepare_signature(self, scan):
+        try:
+            return engine.prepare_signature(self.project, scan)
+        except OSError:
+            return None
 
     def _run_or_cancel(self):
         if self.task and self.task.isRunning():
@@ -5852,6 +6051,15 @@ class MainWindow(QMainWindow):
             self._flush_masks_blocking()
         except Exception as exc:
             self._error(f"Could not save layer mask: {exc}")
+            return
+        pending = [scan for scan in self.project.data["scans"] if self._scan_needs_detection(scan)
+                   and self._prepare_failed.get(scan["id"]) != self._safe_prepare_signature(scan)]
+        if pending or self._prepare_busy():
+            self._run_after_prepare = True
+            for scan in pending:
+                self._queue_prepare(scan)
+            self.status.setText("Preparing scans first (aligning, finding different content); "
+                                "the run starts when they are ready")
             return
         snapshot = copy.deepcopy(self.project.data)
         directory = self.project.directory
