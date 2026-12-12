@@ -174,7 +174,7 @@ class Project:
         replacement = {}
         if np.any(mask):
             buffer = io.BytesIO()
-            Image.fromarray(np.where(mask > 0, 255, 0).astype(np.uint8), "L").save(buffer, format="PNG")
+            Image.fromarray(((mask > 0).view(np.uint8) * np.uint8(255)), "L").save(buffer, format="PNG", compress_level=1)
             contents = buffer.getvalue()
             digest = hashlib.sha256(contents).hexdigest()
             relative = f"assets/reference-masks/{ref['id']}-{digest}.png"
@@ -237,7 +237,7 @@ class Project:
         replacement = {}
         if np.any(mask):
             buffer = io.BytesIO()
-            Image.fromarray(np.where(mask > 0, 255, 0).astype(np.uint8), "L").save(buffer, format="PNG")
+            Image.fromarray(((mask > 0).view(np.uint8) * np.uint8(255)), "L").save(buffer, format="PNG", compress_level=1)
             contents = buffer.getvalue()
             digest = hashlib.sha256(contents).hexdigest()
             relative = f"assets/scan-masks/{scan['id']}-{digest}.png"
@@ -281,7 +281,7 @@ class Project:
         replacement = {}
         if np.any(mask):
             buffer = io.BytesIO()
-            Image.fromarray(np.where(mask > 0, 255, 0).astype(np.uint8), "L").save(buffer, format="PNG")
+            Image.fromarray(((mask > 0).view(np.uint8) * np.uint8(255)), "L").save(buffer, format="PNG", compress_level=1)
             contents = buffer.getvalue()
             digest = hashlib.sha256(contents).hexdigest()
             relative = f"assets/scan-auto-masks/{scan['id']}-{digest}.png"
