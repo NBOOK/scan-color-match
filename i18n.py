@@ -109,6 +109,8 @@ ZH = {
     "Disabled: not used for color matching. Check to use it again": "已停用：不参与校色。勾选即可重新启用",
     "Sampling Mask": "取样遮罩",
     "Layer Mask Tools": "图层遮罩工具",
+    "Paint on either preview: the mask is saved on the reference and mapped through the alignment, so both previews always show the same one. It limits which pixels the LUT is fitted on; the LUT still applies to the full scan":
+        "在任一预览上都可以画：遮罩保存在参考图上，并通过对齐关系映射，所以两个预览显示的始终是同一份。它只限制用哪些像素来拟合 LUT，LUT 仍然作用于整张扫图",
     "Paint on either preview: the left one is the scan's own sampling mask, the right one the reference's. The options below and Clear Mask apply to the mask you used last":
         "在任一预览上都可以画：左边是扫图自己的取样遮罩，右边是参考图的。下面的选项和「清除遮罩」作用于你最近使用的那一个遮罩",
     "Paint on the reference preview which reference colors may be used as evidence; saved in "
