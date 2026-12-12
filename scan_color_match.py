@@ -2884,12 +2884,19 @@ class MainWindow(QMainWindow):
         self.fit_group.addButton(self.fit_rgb)
         self.fit_de76.setChecked(True)
         self.fit_de76.toggled.connect(self._fit_settings_changed)
-        settings.addWidget(fit_label, 0, 0)
+        self.auto_mask_check = QCheckBox("Compute auto mask")
+        self.auto_mask_check.setToolTip(
+            "Look for content the scan has and the reference lacks (balloons, titles, logos) by "
+            "itself, for every scan. Off: nothing is detected; alignment and sampling still run")
+        self.auto_mask_check.setChecked(True)
+        self.auto_mask_check.toggled.connect(self._auto_mask_toggled)
+        settings.addWidget(self.auto_mask_check, 0, 0, 1, 2)
+        settings.addWidget(fit_label, 1, 0)
         fit_row = QHBoxLayout()
         fit_row.addWidget(self.fit_de76)
         fit_row.addWidget(self.fit_rgb)
         fit_row.addStretch(1)
-        settings.addLayout(fit_row, 0, 1)
+        settings.addLayout(fit_row, 1, 1)
         passes_help = ("Global passes for scans with their own LUT: each pass corrects what the "
                        "previous one left. Every further pass gains less, costs a few seconds per "
                        "scan, and fits misalignment and noise in the reference more closely "
@@ -2903,11 +2910,11 @@ class MainWindow(QMainWindow):
         self.passes_box.setValue(engine.DEFAULT_PASSES)
         self.passes_box.setToolTip(passes_help)
         self.passes_box.valueChanged.connect(self._fit_settings_changed)
-        settings.addWidget(passes_label, 1, 0)
+        settings.addWidget(passes_label, 2, 0)
         passes_row = QHBoxLayout()
         passes_row.addWidget(self.passes_box)
         passes_row.addStretch(1)
-        settings.addLayout(passes_row, 1, 1)
+        settings.addLayout(passes_row, 2, 1)
         settings.setColumnStretch(1, 1)
         left_layout.addLayout(settings)
         left_layout.addWidget(_separator())
@@ -3042,13 +3049,6 @@ class MainWindow(QMainWindow):
         self.mask_mode_group.addButton(self.mask_mode_include)
         self.mask_mode_include.toggled.connect(self._mask_mode_changed)
         mask_mode_row = QHBoxLayout()
-        self.auto_mask_check = QCheckBox("Compute auto mask")
-        self.auto_mask_check.setToolTip(
-            "Look for content the scan has and the reference lacks (balloons, titles, logos) by "
-            "itself, for every scan. Off: nothing is detected; alignment and sampling still run")
-        self.auto_mask_check.setChecked(True)
-        self.auto_mask_check.toggled.connect(self._auto_mask_toggled)
-        mask_mode_row.addWidget(self.auto_mask_check)
         mask_grid = QGridLayout()
         mask_grid.addWidget(self.mask_mode_exclude, 0, 0)
         mask_grid.addWidget(self.mask_mode_include, 0, 1)
