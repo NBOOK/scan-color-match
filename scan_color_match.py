@@ -1879,8 +1879,7 @@ class ImageView(QGraphicsView):
         self.adjust_label.setText(
             f"Feather:  {self.brush_radius} px" if self.mode == "polygon" else
             f"Diameter:  {self.brush_radius * 2} px" if not self.hardness_adjustable else
-            f"Diameter:  {self.brush_radius * 2} px
-"
+            f"Diameter:  {self.brush_radius * 2} px\n"
             f"Hardness:  {self.brush_hardness}%")
         self.adjust_label.adjustSize()
         origin = self._brush_adjust_local
