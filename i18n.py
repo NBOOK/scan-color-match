@@ -121,7 +121,10 @@ ZH = {
     "Clear Mask": "清除遮罩",
     "Show mask": "显示遮罩",
     "Show sample points": "显示采样点",
-    "Compute auto mask": "计算自动遮罩",
+    "Auto mask": "自动遮罩",
+    "Compute": "计算",
+    "Look for content the scan has and the reference lacks (balloons, titles, logos) by itself, for every scan":
+        "自动查找扫图上有而参考图上没有的内容（气泡、标题、徽标），对所有扫图生效",
     "Use auto mask": "使用自动遮罩",
     "Look for content the scan has and the reference lacks (balloons, titles, logos) by itself, for every scan. Off: nothing is detected; alignment and sampling still run":
         "自动查找扫图上有而参考图上没有的内容（气泡、标题、徽标），对所有扫图生效。关闭后不再检测，对齐和采样照常进行",
