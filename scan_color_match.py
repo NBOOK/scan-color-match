@@ -2925,7 +2925,7 @@ class MainWindow(QMainWindow):
         root.addWidget(splitter, 1)
 
         left = QWidget()
-        left.setFixedWidth(250)
+        left.setMinimumWidth(250)
         left_layout = QVBoxLayout(left)
         self.project_label = QLabel("No project")
         font = self.project_label.font()
@@ -3085,7 +3085,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(center)
 
         side_scroll = QScrollArea()
-        side_scroll.setFixedWidth(250)
+        side_scroll.setMinimumWidth(250)
         side_scroll.setWidgetResizable(True)
         side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         side = QWidget()
@@ -3269,9 +3269,6 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
         splitter.setSizes([250, 1100, 250])
-        splitter.setHandleWidth(1)
-        for index in (1, 2):
-            splitter.handle(index).setEnabled(False)
 
 
     def _error(self, message: str):
