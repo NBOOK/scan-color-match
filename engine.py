@@ -1311,19 +1311,19 @@ def restricts_colors(scan: dict, refs: list[dict]) -> bool:
             or bool(scan.get("exclude_mask") and scan.get("mask_mode", "exclude") == "include"))
 
 
-def prepare_signature(project, scan: dict) -> str:
-    """Everything the prepared step of a scan depends on."""
+def prepare_signature(project, scan: dict, masks: bool = True) -> str:
+    """Everything the prepared step of a scan depends on (``masks=False``: all but the masks)."""
     refs = []
     for ref in scan["refs"]:
         entry = {"id": ref["id"], "enabled": ref.get("enabled", True),
-                 "mask": project.exclusion_signature(ref)}
+                 "mask": project.exclusion_signature(ref) if masks else None}
         try:
             entry["align"] = alignment_signature(scan, ref)
         except OSError:
             entry["align"] = None
         refs.append(entry)
-    payload = {"path": scan["path"], "mask": project.scan_exclusion_signature(scan),
-               "auto": project.scan_auto_signature(scan), "refs": refs}
+    payload = {"path": scan["path"], "mask": project.scan_exclusion_signature(scan) if masks else None,
+               "auto": project.scan_auto_signature(scan) if masks else None, "refs": refs}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -1390,6 +1390,20 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
             except OSError:
                 pass
     return result
+
+
+def alias_prepared_points(directory: Path, scan_id: str, source: str, target: str) -> bool:
+    """Reuse the samples picked for ``source`` as those of ``target`` (an equivalent input)."""
+    found = load_prepared_points(directory, scan_id, source)
+    if found is None:
+        return False
+    shape, points = found
+    path = _prepared_path(directory, scan_id, target)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.stem + "-tmp.npz")
+    np.savez(temporary, signature=np.array(target), shape=np.array(shape), points=points)
+    replace_file(temporary, path)
+    return True
 
 
 def load_prepared_points(directory: Path, scan_id: str, signature: str):
