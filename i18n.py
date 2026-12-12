@@ -125,6 +125,7 @@ ZH = {
     "Show sample points": "显示采样点",
     "Auto mask": "自动遮罩",
     "Compute": "计算",
+    "Do not compute": "不计算",
     "Look for content the scan has and the reference lacks (balloons, titles, logos) by itself, for every scan":
         "自动查找扫图上有而参考图上没有的内容（气泡、标题、徽标），对所有扫图生效",
     "Use auto mask": "使用自动遮罩",
