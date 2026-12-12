@@ -1330,6 +1330,7 @@ class LiveStrokePreview:
 
 class ImageView(QGraphicsView):
     stroke = Signal(list, bool)
+    strokeMoved = Signal(list, bool, int)   # live stroke so far (empty: the stroke ended)
     polygonSelected = Signal(list, int, int)
     modeChanged = Signal(str)
     viewChanged = Signal(object, object, object)
@@ -1476,6 +1477,7 @@ class ImageView(QGraphicsView):
         self._stroke_coverage = None
         self._stroke_applied = 0
         self._stroke_overlay_saved = None
+        self._mirror_base = None
         self._stroke_tail_box = None
         self._stroke_preview = None
         # Optional LiveStrokePreview: recomposes the corrected result while painting.
@@ -2050,9 +2052,43 @@ class ImageView(QGraphicsView):
             self.mask_display_item.setPixmap(QPixmap())
         self._update_mask_visibility()
 
+    def mirror_stroke(self, points, erase: bool, radius: int):
+        """Draw another view's stroke into this view's mask preview as it is made."""
+        if self._mask_preview is None or self.source_size == (0, 0) or self._mask_preview_base is not None:
+            return
+        if self._mirror_base is None:
+            self._mirror_base = self._mask_preview.copy()
+            self._stroke_coverage = None
+            self._stroke_applied = 0
+            self._stroke_tail_box = None
+            self._stroke_preview = None
+        saved = (self.brush_radius, self.brush_hardness, self._live_active)
+        self.brush_radius, self.brush_hardness, self._live_active = max(1, radius), 100, False
+        self._mask_preview_base = self._mirror_base
+        try:
+            self._compose_mask_preview(list(points), erase)
+        finally:
+            self._mask_preview_base = None
+            self.brush_radius, self.brush_hardness, self._live_active = saved
+
+    def end_mirror(self, restore=False):
+        """The mirrored stroke ended (the caller then redraws the saved mask) or was cancelled
+        (``restore``: back to the mask as it was)."""
+        if self._mirror_base is not None:
+            if restore:
+                self._mask_preview = self._mirror_base
+            self._mirror_base = None
+            self._stroke_coverage = None
+            self._stroke_preview = None
+            self._stroke_applied = 0
+            self._stroke_tail_box = None
+            self._render_mask_preview()
+
     def _flush_stroke(self):
         self._stroke_timer.stop()
         if self.points:
+            if self.mode in {"paint", "erase"}:
+                self.strokeMoved.emit(list(self.points), self.mode == "erase", self.brush_radius)
             self._update_stroke_preview()
             self._update_live_mask(self.mode == "erase")
             if self._live_active:
@@ -2092,6 +2128,7 @@ class ImageView(QGraphicsView):
         self.show_mask = True
 
     def _end_stroke_overlay(self, cancelled=False):
+        self.strokeMoved.emit([], cancelled, 0)
         if self._live_active:
             self._live_active = False
             self.live_stroke.end(cancelled)
@@ -3081,6 +3118,10 @@ class MainWindow(QMainWindow):
         self.reference_view.polygonSelected.connect(lambda points, *_: self._edit_exclusion(points, "polygon"))
         self.reference_view.rectangleSelected.connect(lambda points: self._edit_exclusion(points, "rectangle"))
         self.reference_view.hardness_adjustable = False
+        for source, other in ((self.reference_view, self.result_view),
+                              (self.result_view, self.reference_view)):
+            source.strokeMoved.connect(lambda points, erase, radius, other=other:
+                                       self._mirror_stroke(other, points, erase, radius))
         self.reference_view.brushAdjusted.connect(lambda diameter, _: self.exclusion_diameter.setValue(diameter))
         self.result_view.viewChanged.connect(self.reference_view.sync_view)
         self.result_view.refitted.connect(self._result_refitted)
@@ -4030,6 +4071,15 @@ class MainWindow(QMainWindow):
                 view.set_mode("pan")
             self._keep_scan_tool = False
             self._refresh_mask()
+
+    def _mirror_stroke(self, other, points, erase, radius):
+        """Show a sampling-mask stroke on the other preview while it is being drawn."""
+        if not points:
+            other.end_mirror(restore=erase)      # (for an end, "erase" carries "cancelled")
+            return
+        if (self.edit_exclusions.isChecked() and self._reference_transform is not None
+                and (other is self.reference_view or self._scan_view_driven)):
+            other.mirror_stroke(points, erase, radius)
 
     def _exclusion_stroke(self, points, erase):
         self._edit_exclusion(points, "erase" if erase else "paint")
