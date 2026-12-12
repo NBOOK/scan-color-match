@@ -1724,6 +1724,8 @@ class ImageView(QGraphicsView):
         self.original_item.setVisible(pressed and not self.original_item.pixmap().isNull())
         for item in self._live_tiles.values():
             item.setVisible(not pressed)
+        self.passive_item.setVisible(not pressed)       # overlays hide while comparing
+        self.points_item.setVisible(not pressed)
         self._update_mask_visibility()
 
     def _update_mask_visibility(self):
@@ -2801,7 +2803,8 @@ class MainWindow(QMainWindow):
             return True
         if event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and event.key() == Qt.Key.Key_Space:
             if self.isActiveWindow():
-                self.result_view.set_compare(event.type() == QEvent.Type.KeyPress)
+                for view in (self.result_view, self.reference_view):
+                    view.set_compare(event.type() == QEvent.Type.KeyPress)
                 return True
         if (event.type() == QEvent.Type.KeyPress and self.isActiveWindow()
                 and QApplication.activeModalWidget() is None):
