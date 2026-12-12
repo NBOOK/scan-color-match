@@ -106,6 +106,8 @@ ZH = {
     "Use reference": "使用此参考图",
     "Disabled: not used for color matching. Check to use it again": "已停用：不参与校色。勾选即可重新启用",
     "Sampling Mask": "取样遮罩",
+    "Paint on either preview: the left one is the scan's own sampling mask, the right one the reference's. The options below and Clear Mask apply to the mask you used last":
+        "在任一预览上都可以画：左边是扫图自己的取样遮罩，右边是参考图的。下面的选项和「清除遮罩」作用于你最近使用的那一个遮罩",
     "Paint on the reference preview which reference colors may be used as evidence; saved in "
     "original reference coordinates. The LUT still applies to the full scan.":
         "在参考图预览上涂出哪些参考颜色可以作为校色依据；按参考原图坐标保存。LUT 仍作用于整张扫图。",

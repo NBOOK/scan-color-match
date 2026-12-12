@@ -2678,7 +2678,7 @@ class MainWindow(QMainWindow):
         if (event.type() == QEvent.Type.Leave and hasattr(self, "scan_list")
                 and watched is self.scan_list.viewport()):
             self._scan_hovered(None)
-        if (event.type() == QEvent.Type.MouseButtonPress and hasattr(self, "mask_side_tabs")
+        if (event.type() == QEvent.Type.MouseButtonPress and hasattr(self, "mask_label")
                 and self.edit_exclusions.isChecked()
                 and event.button() == Qt.MouseButton.LeftButton):
             if watched is self.result_view.viewport():
@@ -2894,13 +2894,10 @@ class MainWindow(QMainWindow):
         self.auto_mask_check.setChecked(True)
         self.auto_mask_check.toggled.connect(self._auto_mask_toggled)
         settings.addWidget(auto_label, 0, 0)
-        settings.addWidget(self.auto_mask_check, 0, 1)
+        settings.addWidget(self.auto_mask_check, 0, 1, 1, 2)
         settings.addWidget(fit_label, 1, 0)
-        fit_row = QHBoxLayout()
-        fit_row.addWidget(self.fit_de76)
-        fit_row.addWidget(self.fit_rgb)
-        fit_row.addStretch(1)
-        settings.addLayout(fit_row, 1, 1)
+        settings.addWidget(self.fit_de76, 1, 1)
+        settings.addWidget(self.fit_rgb, 1, 2)
         passes_help = ("Global passes for scans with their own LUT: each pass corrects what the "
                        "previous one left. Every further pass gains less, costs a few seconds per "
                        "scan, and fits misalignment and noise in the reference more closely "
@@ -2915,11 +2912,10 @@ class MainWindow(QMainWindow):
         self.passes_box.setToolTip(passes_help)
         self.passes_box.valueChanged.connect(self._fit_settings_changed)
         settings.addWidget(passes_label, 2, 0)
-        passes_row = QHBoxLayout()
-        passes_row.addWidget(self.passes_box)
-        passes_row.addStretch(1)
-        settings.addLayout(passes_row, 2, 1)
+        self.passes_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        settings.addWidget(self.passes_box, 2, 1, 1, 2)
         settings.setColumnStretch(1, 1)
+        settings.setColumnStretch(2, 1)
         left_layout.addLayout(settings)
         left_layout.addWidget(_separator())
         # One large button: Run Color Match, and Cancel while any task runs.
@@ -3023,24 +3019,12 @@ class MainWindow(QMainWindow):
         self.ref_list.currentItemChanged.connect(self._ref_changed)
         controls.addWidget(self.ref_list)
         self.ref_list.itemChanged.connect(self._reference_item_changed)
-        mask_label = QLabel("Sampling Mask")
-        mask_label.setToolTip("Paint on the reference preview which reference colors may be used as "
-                              "evidence; saved in original reference coordinates. The LUT still "
-                              "applies to the full scan.")
-        controls.addWidget(mask_label)
-        # Which mask everything below is about: the scan's (left preview) or the
-        # reference's (right preview, the default). Painting on a preview selects its tab.
-        self.mask_side_tabs = QTabBar()
-        self.mask_side_tabs.setExpanding(True)
-        self.mask_side_tabs.setDrawBase(True)
-        self.mask_side_tabs.addTab(tr("Scan"))
-        self.mask_side_tabs.addTab(tr("Reference"))
-        self.mask_side_tabs.setTabToolTip(0, tr("The scan's own sampling mask: paint on the left preview"))
-        self.mask_side_tabs.setTabToolTip(1, tr("The reference's sampling mask: paint on the right preview"))
-        self.mask_side_tabs.setCurrentIndex(1)
-        self.mask_side_tabs.currentChanged.connect(
-            lambda index: self._set_mask_side("scan" if index == 0 else "ref"))
-        controls.addWidget(self.mask_side_tabs)
+        self.mask_label = QLabel()
+        self.mask_label.setToolTip(
+            "Paint on either preview: the left one is the scan's own sampling mask, the right one "
+            "the reference's. The options below and Clear Mask apply to the mask you used last")
+        controls.addWidget(self.mask_label)
+        self._update_mask_title()
         self.mask_mode_exclude = QRadioButton("Exclusion")
         self.mask_mode_exclude.setToolTip("Painted pixels (red) are never used: watermarks, text, "
                                           "content that does not match the scan")
@@ -3890,14 +3874,16 @@ class MainWindow(QMainWindow):
         owner = self._current_scan() if self._mask_side == "scan" else self._current_ref()
         return owner.get("mask_mode", "exclude") if owner else "exclude"
 
+    def _update_mask_title(self):
+        side = tr("Scan") if self._mask_side == "scan" else tr("Reference")
+        self.mask_label.setText(f"{tr('Sampling Mask')} · {side}")
+
     def _set_mask_side(self, side):
         """Choose which mask the mode radios (and Clear) are about: "ref" or "scan"."""
         if side == self._mask_side:
             return
         self._mask_side = side
-        blocked = self.mask_side_tabs.blockSignals(True)
-        self.mask_side_tabs.setCurrentIndex(0 if side == "scan" else 1)
-        self.mask_side_tabs.blockSignals(blocked)
+        self._update_mask_title()
         self._update_mask_mode_ui()
         self._refresh_exclusion_overlay()
 
