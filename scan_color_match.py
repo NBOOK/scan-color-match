@@ -2884,13 +2884,17 @@ class MainWindow(QMainWindow):
         self.fit_group.addButton(self.fit_rgb)
         self.fit_de76.setChecked(True)
         self.fit_de76.toggled.connect(self._fit_settings_changed)
-        self.auto_mask_check = QCheckBox("Compute auto mask")
+        auto_label = QLabel("Auto mask")
+        auto_label.setToolTip("Look for content the scan has and the reference lacks (balloons, "
+                              "titles, logos) by itself, for every scan")
+        self.auto_mask_check = QCheckBox("Compute")
         self.auto_mask_check.setToolTip(
             "Look for content the scan has and the reference lacks (balloons, titles, logos) by "
             "itself, for every scan. Off: nothing is detected; alignment and sampling still run")
         self.auto_mask_check.setChecked(True)
         self.auto_mask_check.toggled.connect(self._auto_mask_toggled)
-        settings.addWidget(self.auto_mask_check, 0, 0, 1, 2)
+        settings.addWidget(auto_label, 0, 0)
+        settings.addWidget(self.auto_mask_check, 0, 1)
         settings.addWidget(fit_label, 1, 0)
         fit_row = QHBoxLayout()
         fit_row.addWidget(self.fit_de76)
@@ -3053,14 +3057,15 @@ class MainWindow(QMainWindow):
         mask_grid.addWidget(self.mask_mode_exclude, 0, 0)
         mask_grid.addWidget(self.mask_mode_include, 0, 1)
         mask_mode_row.addLayout(mask_grid)
+        mask_grid.setColumnStretch(0, 1)
+        mask_grid.setColumnStretch(1, 1)
         self.auto_use_check = QCheckBox("Use auto mask")
         self.auto_use_check.setToolTip(
             "Leave the detected areas out of sampling for this scan only (shown red; erase "
             "what should be used). Off: this scan ignores them")
         self.auto_use_check.setChecked(True)
         self.auto_use_check.toggled.connect(self._auto_use_toggled)
-        mask_mode_row.addWidget(self.auto_use_check)
-        mask_mode_row.addStretch(1)
+        mask_grid.addWidget(self.auto_use_check, 2, 0, 1, 2)
         self.show_exclusions = QCheckBox("Show mask")
         self.show_exclusions.setChecked(True)
         self.show_exclusions.toggled.connect(self._refresh_exclusion_overlay)
@@ -3804,6 +3809,7 @@ class MainWindow(QMainWindow):
                 "Paint the reference colors to use only (green). Edits save automatically; rerun Color Match when done"
                 if self._current_mask_mode() == "include" else
                 "Mark untrusted reference colors in red. Edits save automatically; rerun Color Match when done")
+        self._refresh_scan_overlays()
 
     def _set_exclusion_tool(self, mode):
         if mode not in self._exclusion_tool_buttons:
