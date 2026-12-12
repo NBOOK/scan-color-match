@@ -4314,7 +4314,7 @@ class MainWindow(QMainWindow):
         return (ref["id"], self._reference_mask_key(ref), None if self._reference_transform is None
                 else self._reference_transform.tobytes(), size)
 
-    def _patch_painted(self, scan, ref, before, points, kind, radius):
+    def _patch_painted(self, scan, ref, before, points, kind, radius, side="scan"):
         """After a stroke drawn on the scan preview: update the warped-mask memo from the stroke
         alone (cheap) instead of warping the whole mask again."""
         memo = getattr(self, "_painted_memo", None)
@@ -4323,9 +4323,17 @@ class MainWindow(QMainWindow):
             return
         width, height = engine.validate_image(scan["path"])
         scale = np.array([size[0] / width, size[1] / height])
+        points = np.asarray(points, float)
+        if side == "scan":
+            factor = float(scale[0])
+        else:       # drawn on the reference: carry the stroke through the alignment
+            matrix = np.diag([scale[0], scale[1], 1.0]) @ self._reference_transform
+            points = cv2.perspectiveTransform(points.reshape(-1, 1, 2), matrix).reshape(-1, 2)
+            factor = math.sqrt(abs(float(np.linalg.det(matrix[:2, :2]))))
+            scale = np.ones(2)
         stroke = engine.edit_reference_exclusion(np.zeros((size[1], size[0]), np.uint8),
-                                                 np.asarray(points, float) * scale, "paint",
-                                                 max(1, int(round(radius * float(scale[0])))), None) > 0
+                                                 points * scale, "paint",
+                                                 max(1, int(round(radius * factor))), None) > 0
         painted = memo[1] | stroke if kind != "erase" else memo[1] & ~stroke
         painted.flags.writeable = False
         self._painted_memo = (self._painted_key(ref, size), painted)
@@ -4379,8 +4387,8 @@ class MainWindow(QMainWindow):
             saved = self.project.set_reference_exclusion(ref, changed)
             if saved:
                 self._remember_reference_mask(ref, changed)
-                if side == "scan":
-                    self._patch_painted(scan, ref, before, points, kind, radius)
+                if side == "scan" or transform is not None:
+                    self._patch_painted(scan, ref, before, points, kind, radius, side)
             auto = self._scan_auto(scan) if scan.get("auto_use", True) and transform is not None else None
             removing = (kind == "erase") != (ref.get("mask_mode", "exclude") == "include")
             if auto is not None and removing:
