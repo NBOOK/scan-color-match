@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import cv2
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = None      # large scans are expected: no decompression-bomb limit
 from PySide6 import QtGui, QtWidgets
 from PySide6.QtCore import (Qt, QObject, QThread, Signal, QRectF, QPointF, QEvent, QTimer, QSize,
                             QStandardPaths, QSettings, QLocale)
