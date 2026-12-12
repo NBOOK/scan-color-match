@@ -2913,6 +2913,8 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         self.menu_export_current = menu_action(file_menu, "Export Current...", self.export_current, "Ctrl+E")
         self.menu_export_all = menu_action(file_menu, "Export All...", self.export_all)
+        self.menu_export_aligned = menu_action(file_menu, "Export Aligned Reference...",
+                                               self.export_aligned_reference)
         self.menu_export_preview = menu_action(file_menu, "Include Comparison Previews")
         self.menu_export_preview.setCheckable(True)
         self.menu_export_report = menu_action(file_menu, "Include JSON Reports")
@@ -2969,6 +2971,8 @@ class MainWindow(QMainWindow):
         self.menu_batch_import.setEnabled(has_project)
         self.menu_export_current.setEnabled(scan in ready_scans)
         self.menu_export_all.setEnabled(bool(ready_scans))
+        self.menu_export_aligned.setEnabled(bool(
+            scan and scan["path"] and any(ref.get("enabled", True) for ref in scan["refs"])))
 
     def _update_edit_menu(self):
         focused = QApplication.focusWidget()
@@ -3639,6 +3643,7 @@ class MainWindow(QMainWindow):
         if valid:
             for path in valid:
                 self.project.add_reference(scan, path, save=False)
+            scan.pop("auto_masked", None)      # a new reference may differ elsewhere: detect again
             self.project.invalidate()
             self._refresh()
             self.status.setText(f"Added {len(valid)} reference(s)")
@@ -6633,6 +6638,46 @@ class MainWindow(QMainWindow):
         scan = self._current_scan()
         if scan is not None:
             self._export([scan], clear_after=False)
+
+    def export_aligned_reference(self):
+        """Each enabled reference of the current scan, warped onto the scan (transparent where
+        the reference does not reach): stack it under the scan in an editor and erase with a mask."""
+        scan = self._current_scan()
+        refs = [ref for ref in (scan["refs"] if scan else []) if ref.get("enabled", True)]
+        if not refs:
+            return
+        directory = QFileDialog.getExistingDirectory(self, "Choose export folder",
+                                                     self._export_start_directory([scan]))
+        if not directory:
+            return
+        shadow = Project(self.project.directory, copy.deepcopy(self.project.data))
+        shadow_scan = shadow.scan(scan["id"])
+        refs = [next(item for item in shadow_scan["refs"] if item["id"] == ref["id"]) for ref in refs]
+        stem = Path(scan["path"]).stem
+
+        def operation(cancel, progress):
+            saved, failed = [], []
+            for index, ref in enumerate(refs):
+                engine._check_cancel(cancel)
+                progress(index, len(refs), f"Aligning {Path(ref['path']).name}")
+                name = f"{stem}-aligned-reference" + (f"-{index + 1}" if len(refs) > 1 else "") + ".png"
+                try:
+                    saved.append(str(engine.export_aligned_reference(
+                        shadow, shadow_scan, ref, Path(directory), name, cancel)))
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    failed.append(f"{Path(ref['path']).name}: {exc}")
+            progress(len(refs), len(refs), "Done")
+            return saved, failed
+
+        def done(result):
+            saved, failed = result
+            self.status.setText(f"Exported {len(saved)} aligned reference(s); {len(failed)} skipped")
+            if failed:
+                self._error("\n".join(failed[:8]))
+
+        self._start_task(operation, done)
 
     def export_all(self):
         if self.project:

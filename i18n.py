@@ -40,6 +40,7 @@ ZH = {
     "Batch Import (ordered pairs)...": "批量导入（按顺序配对）...",
     "Export Current...": "导出当前...",
     "Export All...": "全部导出...",
+    "Export Aligned Reference...": "导出对齐后的参考图...",
     "Export Current": "导出当前",
     "Export All": "全部导出",
     "Include Comparison Previews": "同时导出对比预览图",
