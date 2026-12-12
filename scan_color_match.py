@@ -174,7 +174,7 @@ QUICK_START_HTML = (
             "the background and content the reference lacks (balloons, titles, logos) is marked "
             "red automatically; erase what should be used, or turn off Auto mask / Use auto mask. "
             "Show sample points displays the pixels the LUT is fitted on. When only part of a "
-            "reference matches the scan, use Edit Mask on either preview: exclude watermarks or "
+            "reference matches the scan, pick a mask tool (Polygon / Paint / Erase) under Sampling Mask and draw on either preview: exclude watermarks or "
             "unmatched content, or switch to Inclusion and paint the matching part. The mask "
             "limits training samples, but the resulting LUT still covers the full scan. If "
             "alignment fails, crop the reference to the matching content before adding it.</p>"
@@ -2779,7 +2779,12 @@ class MainWindow(QMainWindow):
                 return True
         if (event.type() == QEvent.Type.KeyPress and self.isActiveWindow()
                 and QApplication.activeModalWidget() is None):
-            if self.edit_exclusions.isChecked():
+            before_color = not self._calibrated(self._current_scan())
+            if before_color and (self.edit_exclusions.isChecked() or (
+                    event.key() in (Qt.Key.Key_B, Qt.Key.Key_E, Qt.Key.Key_L, Qt.Key.Key_X)
+                    and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                    and not isinstance(QApplication.focusWidget(), (QLineEdit, QSpinBox))
+                    and self.edit_exclusions.isEnabled())):
                 if event.key() == Qt.Key.Key_Backspace:
                     for view in (self.reference_view, self.result_view):
                         if view.mode == "polygon" and view.polygon_points:
@@ -2792,10 +2797,13 @@ class MainWindow(QMainWindow):
                         and not isinstance(QApplication.focusWidget(), (QLineEdit, QSpinBox))):
                     if event.key() == Qt.Key.Key_X:
                         current = self._exclusion_mode
-                        self._set_exclusion_tool(self._exclusion_tool_before_erase
-                                                 if current == "erase" else "erase")
+                        target = self._exclusion_tool_before_erase if current == "erase" else "erase"
                     else:
-                        self._set_exclusion_tool(shortcuts[event.key()])
+                        target = shortcuts[event.key()]
+                    self._exclusion_mode = target
+                    if not self.edit_exclusions.isChecked():
+                        self.edit_exclusions.setChecked(True)
+                    self._set_exclusion_tool(target)
                     return True
                 return super().eventFilter(watched, event)
             if (event.key() == Qt.Key.Key_Backspace and self.result_view.mode == "polygon"
@@ -2845,6 +2853,7 @@ class MainWindow(QMainWindow):
         edit_menu = self.menuBar().addMenu(tr("Edit"))
         self.menu_undo = menu_action(edit_menu, "Undo", self.undo_context, "Ctrl+Z")
         self.menu_redo_mask = menu_action(edit_menu, "Redo Mask Edit", self.redo_stroke, "Ctrl+Y")
+        self.menu_clear_mask = menu_action(edit_menu, "Clear Mask", self._clear_exclusions)
         self.menu_undo_remove = menu_action(edit_menu, "Restore Removed Scan/Reference",
                                             self.undo_remove, "Ctrl+Shift+Z")
         edit_menu.aboutToShow.connect(self._update_edit_menu)
@@ -3145,12 +3154,15 @@ class MainWindow(QMainWindow):
         mask_mode_row.addWidget(_segmented([self.show_exclusions, self.show_points]))
         mask_mode_row.addWidget(_segmented([self.auto_use_check]))
         controls.addLayout(mask_mode_row)
-        exclusion_row = QHBoxLayout()
-        self.edit_exclusions = self._button("Edit Mask", None, exclusion_row)
+        # Editing is entered by picking a mask tool (and left by picking it again), so the
+        # old Edit / Clear buttons are gone; these stay as hidden state carriers.
+        self.edit_exclusions = QPushButton(side)
         self.edit_exclusions.setCheckable(True)
         self.edit_exclusions.toggled.connect(self._toggle_exclusion_edit)
-        self.clear_exclusions = self._button("Clear Mask", self._clear_exclusions, exclusion_row)
-        controls.addLayout(exclusion_row)
+        self.edit_exclusions.hide()
+        self.clear_exclusions = QPushButton(side)
+        self.clear_exclusions.clicked.connect(self._clear_exclusions)
+        self.clear_exclusions.hide()
         self.exclusion_toolbar = QWidget()
         exclusion_tools = QVBoxLayout(self.exclusion_toolbar)
         exclusion_tools.setContentsMargins(0, 0, 0, 0)
@@ -3163,11 +3175,10 @@ class MainWindow(QMainWindow):
         for mode, title, tip in (("polygon", "Polygon", "Polygon (L): click the first point to close"),
                                  ("paint", "Paint", "Brush (B)"),
                                  ("erase", "Erase", "Eraser (E) · X switches back")):
-            button = self._button(title, lambda _=False, mode=mode: self._set_exclusion_tool(mode), tool_row)
+            button = self._button(title, lambda _=False, mode=mode: self._mask_tool_clicked(mode), tool_row)
             button.setCheckable(True)
             button.setToolTip(tip)
             self._exclusion_tool_buttons[mode] = button
-        self._exclusion_tool_buttons["polygon"].setChecked(True)
         exclusion_tools.addLayout(tool_row)
         self.exclusion_diameter_row = QWidget()
         diameter_row = QHBoxLayout(self.exclusion_diameter_row)
@@ -3181,7 +3192,6 @@ class MainWindow(QMainWindow):
         exclusion_tools.addWidget(self.exclusion_diameter_row)
         self.exclusion_diameter_row.hide()  # only the brush and the eraser have a diameter
         controls.addWidget(self.exclusion_toolbar)
-        self.exclusion_toolbar.hide()
 
         controls.addWidget(_separator())
         controls.addWidget(QLabel("LUT Mode"))
@@ -3192,6 +3202,7 @@ class MainWindow(QMainWindow):
 
         local_controls = controls
         local_controls.addWidget(_separator())
+        local_controls.addWidget(QLabel("Layer Mask Tools"))
         paint_row = QHBoxLayout()
         # The active tool's button stays pressed; clicking it again leaves the tool.
         self._tool_buttons = {}
@@ -3207,23 +3218,24 @@ class MainWindow(QMainWindow):
         tool_parameters = QGridLayout()
         tool_parameters.setHorizontalSpacing(6)
         self.tool_size_label = QLabel("Diameter")
+        self.tool_hardness_label = QLabel("Hardness")
         tool_parameters.addWidget(self.tool_size_label, 0, 0)
-        tool_parameters.addWidget(QLabel("Hardness"), 0, 1)
+        tool_parameters.addWidget(self.tool_hardness_label, 1, 0)
         self._tool_values = {
             "polygon": (POLYGON_DEFAULT_FEATHER, None), "paint": (100, 80), "erase": (100, 80),
         }
         self.tool_diameter = QSpinBox()
         self.tool_diameter.setRange(2, 3000)
         self.tool_diameter.setSingleStep(2)
-        self.tool_diameter.setFixedWidth(100)
+        self.tool_diameter.setMinimumWidth(80)
         self.tool_hardness = QSpinBox()
         self.tool_hardness.setRange(0, 100)
-        self.tool_hardness.setFixedWidth(90)
-        tool_parameters.addWidget(self.tool_diameter, 1, 0)
+        self.tool_hardness.setMinimumWidth(80)
+        tool_parameters.addWidget(self.tool_diameter, 0, 1)
         tool_parameters.addWidget(self.tool_hardness, 1, 1)
         self.tool_diameter.valueChanged.connect(self._tool_parameter_changed)
         self.tool_hardness.valueChanged.connect(self._tool_parameter_changed)
-        tool_parameters.setColumnStretch(2, 1)
+        tool_parameters.setColumnStretch(1, 1)
         self._last_tool_mode = "pan"
         self._tool_before_erase = "paint"
         self.result_view.modeChanged.connect(self._tool_mode_changed)
@@ -3867,9 +3879,12 @@ class MainWindow(QMainWindow):
         if editing and (not self._current_ref() or (self.task and self.task.isRunning())):
             self.edit_exclusions.setChecked(False)
             return
-        self.exclusion_toolbar.setVisible(editing)
         self.reference_view.cancel_current_action()
         if not editing:
+            for button in self._exclusion_tool_buttons.values():
+                blocked = button.blockSignals(True)
+                button.setChecked(False)
+                button.blockSignals(blocked)
             self._sync_scan_view()
         if editing:
             self.result_view.cancel_current_action()
@@ -3880,6 +3895,23 @@ class MainWindow(QMainWindow):
                 if self._current_mask_mode() == "include" else
                 "Mark untrusted reference colors in red. Edits save automatically; rerun Color Match when done")
         self._refresh_scan_overlays()
+
+    def _mask_tool_clicked(self, mode):
+        """A mask tool button: pick the tool and start editing; the active one leaves editing."""
+        if self.edit_exclusions.isChecked() and self._exclusion_mode == mode:
+            self.edit_exclusions.setChecked(False)
+            return
+        if not self.edit_exclusions.isEnabled():
+            self._exclusion_tool_buttons[mode].setChecked(False)
+            return
+        self._exclusion_mode = mode
+        self.edit_exclusions.setChecked(True)
+        self._set_exclusion_tool(mode)
+
+    def _calibrated(self, scan):
+        """Whether the scan already has a color-matched result (the layer tools' time)."""
+        run = self.project.run_dir() if self.project else None
+        return bool(scan and run and (run / "base" / f"{scan['id']}.png").exists())
 
     def _set_exclusion_tool(self, mode):
         if mode not in self._exclusion_tool_buttons:
@@ -4455,6 +4487,9 @@ class MainWindow(QMainWindow):
             ref.get("exclude_mask") or (scan_now and (scan_now.get("exclude_mask")
                                                       or scan_now.get("auto_mask")))))
         self._update_mask_mode_ui()
+        for button in self._exclusion_tool_buttons.values():
+            button.setEnabled(enabled)
+        self.menu_clear_mask.setEnabled(self.clear_exclusions.isEnabled())
         if not enabled and self.edit_exclusions.isChecked():
             self.edit_exclusions.setChecked(False)
         mask_key = self._reference_mask_key(ref) if enabled else None
@@ -5460,6 +5495,7 @@ class MainWindow(QMainWindow):
         self.tool_size_label.setText("Feather" if polygon else "Diameter")
         self.tool_diameter.setEnabled(mode in self._tool_values)
         self.tool_hardness.setEnabled(mode in {"paint", "erase"})
+        self.tool_hardness_label.setEnabled(mode in {"paint", "erase"})
         blocked = self.tool_diameter.blockSignals(True)
         self.tool_diameter.setRange(0 if polygon else 2, POLYGON_MAX_FEATHER if polygon else 3000)
         self.tool_diameter.setSingleStep(1 if polygon else 2)
