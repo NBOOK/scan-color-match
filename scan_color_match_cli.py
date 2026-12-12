@@ -16,6 +16,7 @@ import sys
 import threading
 import numpy as np
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = None      # large scans are expected: no decompression-bomb limit
 from multiprocessing import freeze_support
 from pathlib import Path
 

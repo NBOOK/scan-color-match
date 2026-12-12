@@ -32,6 +32,7 @@ from typing import Callable
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
+Image.MAX_IMAGE_PIXELS = None      # large scans are expected: no decompression-bomb limit
 
 cv2.setNumThreads(1)
 
