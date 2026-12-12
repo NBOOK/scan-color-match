@@ -3190,7 +3190,7 @@ class MainWindow(QMainWindow):
         self.exclusion_diameter.valueChanged.connect(self._exclusion_diameter_changed)
         diameter_row.addWidget(self.exclusion_diameter)
         exclusion_tools.addWidget(self.exclusion_diameter_row)
-        self.exclusion_diameter_row.hide()  # only the brush and the eraser have a diameter
+        self.exclusion_diameter_row.setEnabled(False)   # polygon is the default tool
         controls.addWidget(self.exclusion_toolbar)
 
         controls.addWidget(_separator())
@@ -3220,22 +3220,23 @@ class MainWindow(QMainWindow):
         self.tool_size_label = QLabel("Diameter")
         self.tool_hardness_label = QLabel("Hardness")
         tool_parameters.addWidget(self.tool_size_label, 0, 0)
-        tool_parameters.addWidget(self.tool_hardness_label, 1, 0)
+        tool_parameters.addWidget(self.tool_hardness_label, 0, 2)
         self._tool_values = {
             "polygon": (POLYGON_DEFAULT_FEATHER, None), "paint": (100, 80), "erase": (100, 80),
         }
         self.tool_diameter = QSpinBox()
         self.tool_diameter.setRange(2, 3000)
         self.tool_diameter.setSingleStep(2)
-        self.tool_diameter.setMinimumWidth(80)
+        self.tool_diameter.setMinimumWidth(50)
         self.tool_hardness = QSpinBox()
         self.tool_hardness.setRange(0, 100)
-        self.tool_hardness.setMinimumWidth(80)
+        self.tool_hardness.setMinimumWidth(50)
         tool_parameters.addWidget(self.tool_diameter, 0, 1)
-        tool_parameters.addWidget(self.tool_hardness, 1, 1)
+        tool_parameters.addWidget(self.tool_hardness, 0, 3)
         self.tool_diameter.valueChanged.connect(self._tool_parameter_changed)
         self.tool_hardness.valueChanged.connect(self._tool_parameter_changed)
         tool_parameters.setColumnStretch(1, 1)
+        tool_parameters.setColumnStretch(3, 1)
         self._last_tool_mode = "pan"
         self._tool_before_erase = "paint"
         self.result_view.modeChanged.connect(self._tool_mode_changed)
@@ -3925,7 +3926,7 @@ class MainWindow(QMainWindow):
 
     def _exclusion_tool_changed(self, *_):
         mode = self._exclusion_mode
-        self.exclusion_diameter_row.setVisible(mode in {"paint", "erase"})
+        self.exclusion_diameter_row.setEnabled(mode in {"paint", "erase"})
         if mode == "erase" and self._exclusion_last_tool != "erase":
             self._exclusion_tool_before_erase = self._exclusion_last_tool
         self._exclusion_last_tool = mode
