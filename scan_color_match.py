@@ -4293,6 +4293,10 @@ class MainWindow(QMainWindow):
         width, height = engine.validate_image(scan["path"])
         transform = self._reference_transform
         painted = np.zeros((size[1], size[0]), bool)
+        key = self._painted_key(ref, size)
+        memo = getattr(self, "_painted_memo", None)
+        if memo is not None and memo[0] == key:
+            return memo[1]
         if ref.get("exclude_mask") and transform is not None:
             mask = self._reference_mask(ref)
             ref_h, ref_w = mask.shape
@@ -4303,7 +4307,28 @@ class MainWindow(QMainWindow):
                 mask = cv2.resize(mask, small, interpolation=cv2.INTER_AREA)
                 matrix = matrix @ np.diag([ref_w / small[0], ref_h / small[1], 1.0])
             painted = engine.warp_exclusion(mask, matrix, size, margin=0)
+        self._painted_memo = (key, painted)
         return painted
+
+    def _painted_key(self, ref, size):
+        return (ref["id"], self._reference_mask_key(ref), None if self._reference_transform is None
+                else self._reference_transform.tobytes(), size)
+
+    def _patch_painted(self, scan, ref, before, points, kind, radius):
+        """After a stroke drawn on the scan preview: update the warped-mask memo from the stroke
+        alone (cheap) instead of warping the whole mask again."""
+        memo = getattr(self, "_painted_memo", None)
+        size, _ = self._preview_size(scan)
+        if memo is None or memo[0] != before or self._painted_key(ref, size) == before:
+            return
+        width, height = engine.validate_image(scan["path"])
+        scale = np.array([size[0] / width, size[1] / height])
+        stroke = engine.edit_reference_exclusion(np.zeros((size[1], size[0]), np.uint8),
+                                                 np.asarray(points, float) * scale, "paint",
+                                                 max(1, int(round(radius * float(scale[0])))), None) > 0
+        painted = memo[1] | stroke if kind != "erase" else memo[1] & ~stroke
+        painted.flags.writeable = False
+        self._painted_memo = (self._painted_key(ref, size), painted)
 
     def _after_exclusion_edit(self, scan=None, automatic=False):
         scan = scan or self._current_scan()
@@ -4348,11 +4373,14 @@ class MainWindow(QMainWindow):
             previous = self._exclusion_pair(ref, scan)
             view = self.result_view if side == "scan" else self.reference_view
             radius = radius or view.brush_radius
+            before = self._painted_key(ref, self._preview_size(scan)[0])
             changed = engine.edit_reference_exclusion(self._reference_mask(ref), points, kind,
                                                       radius, transform)
             saved = self.project.set_reference_exclusion(ref, changed)
             if saved:
                 self._remember_reference_mask(ref, changed)
+                if side == "scan":
+                    self._patch_painted(scan, ref, before, points, kind, radius)
             auto = self._scan_auto(scan) if scan.get("auto_use", True) and transform is not None else None
             removing = (kind == "erase") != (ref.get("mask_mode", "exclude") == "include")
             if auto is not None and removing:
