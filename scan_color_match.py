@@ -4320,18 +4320,14 @@ class MainWindow(QMainWindow):
         alone (cheap) instead of warping the whole mask again."""
         memo = getattr(self, "_painted_memo", None)
         size, _ = self._preview_size(scan)
-        if memo is None or memo[0] != before or self._painted_key(ref, size) == before:
+        if (memo is None or self._reference_transform is None or memo[0] != before
+                or self._painted_key(ref, size) == before):
             return
         width, height = engine.validate_image(scan["path"])
         scale = np.array([size[0] / width, size[1] / height])
+        # Both previews show the aligned (scan) space, so strokes from either arrive in it.
         points = np.asarray(points, float)
-        if side == "scan":
-            factor = float(scale[0])
-        else:       # drawn on the reference: carry the stroke through the alignment
-            matrix = np.diag([scale[0], scale[1], 1.0]) @ self._reference_transform
-            points = cv2.perspectiveTransform(points.reshape(-1, 1, 2), matrix).reshape(-1, 2)
-            factor = math.sqrt(abs(float(np.linalg.det(matrix[:2, :2]))))
-            scale = np.ones(2)
+        factor = float(scale[0])
         stroke = engine.edit_reference_exclusion(np.zeros((size[1], size[0]), np.uint8),
                                                  points * scale, "paint" if kind == "erase" else kind,
                                                  max(1, int(round(radius * factor))), None) > 0
