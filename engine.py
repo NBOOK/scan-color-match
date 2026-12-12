@@ -442,6 +442,51 @@ def _alignment_for(ms, directory: Path, scan: dict, ref: dict, scan_rgb, ref_rgb
     return homography, matches, inliers, ratio, False
 
 
+def export_aligned_reference(project, scan: dict, ref: dict, directory: Path, name: str,
+                             cancel: threading.Event | None = None) -> Path:
+    """Save the reference warped onto the scan: same pixel size and position as the scan, at the
+    scan's full resolution. Where the reference does not reach, the image is transparent."""
+    directory = Path(directory)
+    ref_rgb, ref_alpha, ref_info = load_image(ref["path"])
+    width, height = validate_image(scan["path"])
+    signature = alignment_signature(scan, ref)
+    cached = project.directory / "cache" / "alignments" / f"{ref['id']}-{signature}.npz"
+    homography = None
+    if cached.exists():
+        try:
+            with np.load(cached) as data:
+                homography = data["homography"]
+        except Exception:
+            homography = None
+    if homography is None:
+        scan_rgb, _, _ = load_image(scan["path"])
+        homography, matches, inliers, ratio, _ = _alignment_for(
+            _matcher(), project.directory, scan, ref, scan_rgb, ref_rgb, signature)
+        del scan_rgb
+        if matches < 40 or inliers < 25 or ratio < .25:
+            raise ValueError(f"Weak alignment: {inliers}/{matches} inliers")
+    if cancel is not None:
+        _check_cancel(cancel)
+    # Colour is resampled with Lanczos and the border repeated (it is hidden by the alpha);
+    # the alpha is warped on its own with zero outside, so the edge is soft and honest.
+    rgb = cv2.warpPerspective(ref_rgb, homography, (width, height), flags=cv2.INTER_LANCZOS4,
+                              borderMode=cv2.BORDER_REPLICATE)
+    del ref_rgb
+    alpha = cv2.warpPerspective(ref_alpha, homography, (width, height), flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    with Image.open(scan["path"]) as scan_image:
+        info = {key: scan_image.info[key] for key in ("dpi",) if key in scan_image.info}
+    if "icc_profile" in ref_info:
+        info["icc_profile"] = ref_info["icc_profile"]
+    target = directory / name
+    counter = 2
+    while target.exists():
+        target = directory / f"{Path(name).stem} ({counter}){Path(name).suffix}"
+        counter += 1
+    _save_png(target, rgb, alpha, info)
+    return target
+
+
 MISMATCH_FLOOR = 10.0     # ΔE76 a pixel must differ by, after the colour fit, to be called different content
 MISMATCH_SPREAD = 4.0     # ...and this many robust standard deviations above the typical residual
 MISMATCH_VOTE = .5        # share of the voting pixels around that must differ for the area to count
