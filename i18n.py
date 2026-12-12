@@ -40,6 +40,8 @@ ZH = {
     "Batch Import (ordered pairs)...": "批量导入（按顺序配对）...",
     "Export Current...": "导出当前...",
     "Export All...": "全部导出...",
+    "Export Current": "导出当前",
+    "Export All": "全部导出",
     "Include Comparison Previews": "同时导出对比预览图",
     "Include JSON Reports": "同时导出 JSON 报告",
     "Exit": "退出",
@@ -125,7 +127,7 @@ ZH = {
     "Show sample points": "显示采样点",
     "Auto mask": "自动遮罩",
     "Compute": "计算",
-    "Do not compute": "不计算",
+    "Skip": "不计算",
     "Look for content the scan has and the reference lacks (balloons, titles, logos) by itself, for every scan":
         "自动查找扫图上有而参考图上没有的内容（气泡、标题、徽标），对所有扫图生效",
     "Use auto mask": "使用自动遮罩",
@@ -546,6 +548,8 @@ QUICK_START_ZH = (
     "<p><b>2.</b> 把一张或多张扫图拖到左侧列表。选中一张扫图，再把它的参考图拖到“参考图”列表，文件名不需要一致。"
     "向预览拖入单张图片会替换当前选中的图片；没有选中时则添加。</p>"
     "<p><b>3.</b> 选择“共享”或“独立 LUT”，然后点“运行校色”。没有参考图的扫图使用共享 LUT。"
+    "添加参考图后，程序会在后台自动对齐，并把参考图上没有的内容（气泡、标题、徽标）自动标成红色；"
+    "需要使用的部分用橡皮擦掉，也可以关掉“自动遮罩”或“使用自动遮罩”。“显示采样点”会标出用于拟合 LUT 的像素。"
     "如果参考图只有一部分和扫图对应，在参考图预览上点“编辑遮罩”：排除水印或对不上的内容，"
     "或切换到“仅用选区”并涂出对应的部分。遮罩只限制训练样本，LUT 仍然作用于整张扫图。"
     "如果对齐失败，先把参考图裁切到与扫图对应的部分再添加。</p>"

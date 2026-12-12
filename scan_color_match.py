@@ -170,11 +170,14 @@ QUICK_START_HTML = (
             "reference image(s) onto the References list. File names do not need to match. "
             "Dropping one image on a preview replaces its selected image; if none is selected, it adds one.</p>"
             "<p><b>3.</b> Choose Shared or Own LUT, then click Run Color Match. Scans without "
-            "references use the shared LUT. When only part of a reference matches the scan, "
-            "use Edit Mask on the reference preview: exclude watermarks or unmatched content, or "
-            "switch to Inclusion and paint the matching part. The mask limits training "
-            "samples, but the resulting LUT still covers the full scan. If alignment fails, crop "
-            "the reference to the matching content before adding it.</p>"
+            "references use the shared LUT. As soon as a reference is added, the scan is aligned in "
+            "the background and content the reference lacks (balloons, titles, logos) is marked "
+            "red automatically; erase what should be used, or turn off Auto mask / Use auto mask. "
+            "Show sample points displays the pixels the LUT is fitted on. When only part of a "
+            "reference matches the scan, use Edit Mask on either preview: exclude watermarks or "
+            "unmatched content, or switch to Inclusion and paint the matching part. The mask "
+            "limits training samples, but the resulting LUT still covers the full scan. If "
+            "alignment fails, crop the reference to the matching content before adding it.</p>"
             "<p><b>4.</b> For a local fix, select a reference, paint or draw a "
             "polygon, then click Refine All. It fits changed layers from bottom to top and "
             "chooses their strengths automatically. Toggle each layer with its checkbox.</p>"
@@ -2922,8 +2925,8 @@ class MainWindow(QMainWindow):
         root.addWidget(splitter, 1)
 
         left = QWidget()
-        left.setMinimumWidth(220)
-        left.setMaximumWidth(360)
+        left.setMinimumWidth(190)
+        left.setMaximumWidth(300)
         left_layout = QVBoxLayout(left)
         self.project_label = QLabel("No project")
         font = self.project_label.font()
@@ -2971,7 +2974,7 @@ class MainWindow(QMainWindow):
                     "by itself, for every scan. Off: nothing is detected; alignment and sampling "
                     "still run")
         self.auto_mask_check = QPushButton("Compute")     # the "on" side: checked == compute
-        self.auto_mask_off = QPushButton("Do not compute")
+        self.auto_mask_off = QPushButton("Skip")
         self.auto_mask_check.setToolTip(auto_tip)
         self.auto_mask_off.setToolTip(auto_tip)
         self.auto_mask_group = QButtonGroup(self)
@@ -3022,8 +3025,8 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.status)
         left_layout.addWidget(_separator())
         export_row = QHBoxLayout()
-        self.export_button = self._button("Export Current...", self.export_current, export_row)
-        self.export_all_button = self._button("Export All...", self.export_all, export_row)
+        self.export_button = self._button("Export Current", self.export_current, export_row)
+        self.export_all_button = self._button("Export All", self.export_all, export_row)
         left_layout.addLayout(export_row)
         splitter.addWidget(left)
         self.left_panel = left
@@ -3083,8 +3086,8 @@ class MainWindow(QMainWindow):
         splitter.addWidget(center)
 
         side_scroll = QScrollArea()
-        side_scroll.setMinimumWidth(290)
-        side_scroll.setMaximumWidth(320)
+        side_scroll.setMinimumWidth(260)
+        side_scroll.setMaximumWidth(300)
         side_scroll.setWidgetResizable(True)
         side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         side = QWidget()
@@ -3267,7 +3270,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
-        splitter.setSizes([250, 950, 300])
+        splitter.setSizes([200, 1100, 270])
 
 
     def _error(self, message: str):
