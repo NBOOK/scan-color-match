@@ -100,15 +100,17 @@ def solve_weighted(x: np.ndarray, y: np.ndarray, sample_weight: np.ndarray, ridg
     return np.linalg.solve(lhs, rhs)
 
 
-def fit_mapping(source: np.ndarray, target: np.ndarray) -> np.ndarray:
+def fit_mapping(source: np.ndarray, target: np.ndarray, base_weight=None) -> np.ndarray:
+    """Weighted polynomial fit; ``base_weight`` (mean 1) says how much each pair counts."""
     x = features(source.astype(np.float64))
     y = target.astype(np.float64)
-    weight = np.ones(len(source), dtype=np.float64)
+    base = np.ones(len(source), dtype=np.float64) if base_weight is None else base_weight
+    weight = base
     mapping = identity_weights()
     for _ in range(4):
         mapping = solve_weighted(x, y, weight)
         residual = np.mean(np.abs(np.clip(x @ mapping, 0, 1) - y), axis=1)
-        weight = np.minimum(1.0, 0.035 / np.maximum(residual, 1e-6))
+        weight = base * np.minimum(1.0, 0.035 / np.maximum(residual, 1e-6))
     return mapping
 
 
@@ -135,7 +137,8 @@ def _lab_with_jacobian(rgb: np.ndarray):
     return lab, jacobian
 
 
-def fit_perceptual_mapping(source: np.ndarray, target: np.ndarray, iterations: int = 40) -> np.ndarray:
+def fit_perceptual_mapping(source: np.ndarray, target: np.ndarray, iterations: int = 40,
+                           base_weight=None) -> np.ndarray:
     """Fit the polynomial to the mean Delta E76 used by held-out validation.
 
     Gauss-Newton on the Lab residuals, reweighted by 1/distance so that it minimizes
@@ -148,19 +151,20 @@ def fit_perceptual_mapping(source: np.ndarray, target: np.ndarray, iterations: i
     identity = identity_weights()
     target_lab, _ = _lab_with_jacobian(target.astype(np.float64))
     count = len(x)
+    base = np.ones(count) if base_weight is None else base_weight    # mean 1
 
     def objective(mapping):
         lab, jacobian = _lab_with_jacobian(x @ mapping)
         residual = lab - target_lab
         distance = np.sqrt(np.sum(residual * residual, axis=1) + .01)
-        value = float(distance.mean() + .01 * np.sum((mapping - identity) ** 2))
+        value = float((base * distance).mean() + .01 * np.sum((mapping - identity) ** 2))
         return value, residual, distance, jacobian
 
-    mapping = fit_mapping(source, target)
+    mapping = fit_mapping(source, target, base_weight)
     value, residual, distance, jacobian = objective(mapping)
     for _ in range(iterations):
         design = np.einsum("nik,nj->nijk", jacobian, x).reshape(count * 3, 60)
-        weighted = design.T * np.repeat(1 / distance, 3)
+        weighted = design.T * np.repeat(base / distance, 3)
         lhs = weighted @ design / count + .02 * np.eye(60)
         rhs = -(weighted @ residual.reshape(-1) / count + .02 * (mapping - identity).reshape(-1))
         step = np.linalg.solve(lhs, rhs).reshape(20, 3)

@@ -1428,9 +1428,9 @@ class ImageView(QGraphicsView):
         else:
             self._user_view = False
             self._syncing = True
-            self.scene().setSceneRect(QRectF(0, 0, *self.source_size))
+            self.scene().setSceneRect(self._scroll_rect())
             self.resetTransform()
-            self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            self.fitInView(self._image_rect(), Qt.AspectRatioMode.KeepAspectRatio)
             self._syncing = False
             self._fit_serial += 1
             self._apply_brush_cursor()  # the ring's on-screen size follows the zoom
@@ -1515,7 +1515,7 @@ class ImageView(QGraphicsView):
             self.source_size[0] / pixmap.width(), self.source_size[1] / pixmap.height()))
         if not self._view_touched:
             self._syncing = True
-            self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            self.fitInView(self._image_rect(), Qt.AspectRatioMode.KeepAspectRatio)
             self._syncing = False
             self._fit_serial += 1
             self._apply_brush_cursor()
@@ -2120,6 +2120,19 @@ class ImageView(QGraphicsView):
         self.adjust_label.hide()
         self.unsetCursor()
         self.set_mode("pan")
+
+    def _image_rect(self) -> QRectF:
+        return QRectF(0, 0, *self.source_size)
+
+    def _scroll_rect(self) -> QRectF:
+        """The scrollable area: the image plus room to drag its edges toward the middle.
+
+        Without it a view cannot scroll past the image, so an edge that has reached the
+        window border can not be moved inwards, and a polygon corner can not be placed
+        on (or past) it.
+        """
+        margin = max(self.source_size)
+        return self._image_rect().adjusted(-margin, -margin, margin, margin)
 
     def _point(self, event) -> QPointF:
         point = self.mapToScene(event.position().toPoint())
@@ -2795,6 +2808,8 @@ class MainWindow(QMainWindow):
         self.scan_list.deleteRequested.connect(self.remove_selected_scans)
         self.scan_list.undoRequested.connect(self.undo_remove)
         self.scan_list.currentItemChanged.connect(self._selected_scan_changed)
+        self.scan_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.scan_list.customContextMenuRequested.connect(self._scan_context_menu)
         self.scan_list.setMouseTracking(True)
         self.scan_list.itemEntered.connect(self._scan_hovered)
         self.scan_list.viewport().installEventFilter(self)
@@ -3613,16 +3628,74 @@ class MainWindow(QMainWindow):
         scan = self._current_scan()
         choice = self.mode_combo.currentData()
         if scan and choice:
-            was_current = self.project.is_current()
+            self._apply_lut_mode([scan], choice)
+
+    @staticmethod
+    def _lut_mode_applies(scan, choice, scans_by_id):
+        """Can this scan take this LUT mode? (Own needs references; only the others can follow.)"""
+        if choice in ("own", "own+shared"):
+            return bool(scan["refs"])
+        if choice.startswith("follow:"):
+            target = scans_by_id.get(choice.split(":", 1)[1])
+            return (not scan["refs"] and target is not None and target is not scan
+                    and target.get("mode") == "own" and bool(target["refs"]))
+        return True
+
+    def _apply_lut_mode(self, scans, choice):
+        """Set the LUT mode of every given scan it applies to; returns how many changed."""
+        by_id = {scan["id"]: scan for scan in self.project.data["scans"]}
+        targets = [scan for scan in scans if self._lut_mode_applies(scan, choice, by_id)]
+        if not targets:
+            return 0
+        was_current = self.project.is_current()
+        for scan in targets:
             if choice.startswith("follow:"):
                 scan["mode"], scan["follow"] = "follow", choice.split(":", 1)[1]
             else:
                 scan["mode"] = "own" if choice in ("own", "own+shared") else choice
                 scan["include_shared"] = choice == "own+shared"
                 scan.pop("follow", None)
-            self.project.invalidate()
-            self._update_without_rerun(was_current, [scan])
-            self._refresh()
+        self.project.invalidate()
+        self._update_without_rerun(was_current, targets)
+        self._refresh()
+        return len(targets)
+
+    def _scan_context_menu(self, position):
+        """Right-click on the scan list: change the LUT mode of the selection, or delete it."""
+        if not self.project or (self.task and self.task.isRunning()):
+            return
+        item = self.scan_list.itemAt(position)
+        if item is None:
+            return
+        if not item.isSelected():
+            self.scan_list.clearSelection()
+            item.setSelected(True)
+            self.scan_list.setCurrentItem(item)
+        selected = {entry.data(Qt.ItemDataRole.UserRole) for entry in self.scan_list.selectedItems()}
+        scans = [scan for scan in self.project.data["scans"] if scan["id"] in selected]
+        by_id = {scan["id"]: scan for scan in self.project.data["scans"]}
+        menu = QMenu(self)
+        modes = menu.addMenu(tr("LUT Mode"))
+
+        def add(parent, label, choice):
+            action = parent.addAction(label)
+            action.setEnabled(any(self._lut_mode_applies(scan, choice, by_id) for scan in scans))
+            action.triggered.connect(lambda _=False, choice=choice: self._apply_lut_mode(scans, choice))
+
+        with_references = any(scan["refs"] for scan in scans)
+        add(modes, tr("Own LUT"), "own")
+        add(modes, tr("Shared + joint training" if with_references else "Shared"), "shared")
+        add(modes, tr("Own + joint training"), "own+shared")
+        followable = [(number, other) for number, other in enumerate(self.project.data["scans"], 1)
+                      if other["id"] not in selected and other.get("mode") == "own" and other["refs"]]
+        if followable and any(not scan["refs"] for scan in scans):
+            modes.addSeparator()
+            for number, other in followable:
+                name = Path(other["path"]).name if other["path"] else ""
+                add(modes, tr(f"Use #{number} {name} LUT"), f"follow:{other['id']}")
+        menu.addSeparator()
+        menu.addAction(tr("Delete")).triggered.connect(self.remove_selected_scans)
+        menu.exec(self.scan_list.viewport().mapToGlobal(position))
 
     def _exclusion_key(self):
         scan, ref = self._current_scan(), self._current_ref()

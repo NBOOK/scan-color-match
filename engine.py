@@ -487,6 +487,26 @@ def _balanced_samples(sample_groups):
 
 
 PERCEPTUAL_SAMPLES = 12000
+DENSITY_LEVELS = 16          # colour cells per RGB axis used to measure how common a colour is
+DENSITY_MAX_RATIO = 8.0      # the rarest colours count at most this many times more than the commonest
+DENSITY_WEIGHTING = True
+
+
+def _density_weights(source: np.ndarray) -> np.ndarray | None:
+    """Per-pair weights (mean 1) that stop the commonest colours from deciding the fit.
+
+    Pages are often mostly paper or one flat colour; sampled by area, nearly every pair
+    would be that colour and the rest of the gamut would barely count. Each pair is
+    weighted by 1 / sqrt(pairs sharing its colour cell), so area still matters but less,
+    and capped so that rare, noisy colours can not dominate either.
+    """
+    if not DENSITY_WEIGHTING or len(source) < 100:
+        return None
+    cells = np.clip(np.round(np.clip(source, 0, 1) * (DENSITY_LEVELS - 1)), 0, DENSITY_LEVELS - 1)
+    key = ((cells[:, 0] * DENSITY_LEVELS + cells[:, 1]) * DENSITY_LEVELS + cells[:, 2]).astype(np.int64)
+    _, inverse, counts = np.unique(key, return_inverse=True, return_counts=True)
+    weight = np.clip(np.sqrt(counts.max() / counts[inverse]), 1.0, DENSITY_MAX_RATIO)
+    return weight / weight.mean()
 
 
 def _fit_pairs(ms, source, target, perceptual=False):
@@ -495,12 +515,15 @@ def _fit_pairs(ms, source, target, perceptual=False):
     The perceptual optimizer is iterative; 12k pairs pin 60 coefficients down just as
     well as 30k and keep it a few times faster.
     """
+    weight = _density_weights(source)
     if not perceptual:
-        return ms.fit_mapping(source, target)
+        return ms.fit_mapping(source, target, weight)
     if len(source) > PERCEPTUAL_SAMPLES:
         chosen = np.random.default_rng(5021).choice(len(source), PERCEPTUAL_SAMPLES, replace=False)
         source, target = source[chosen], target[chosen]
-    return ms.fit_perceptual_mapping(source, target)
+        if weight is not None:
+            weight = weight[chosen] / weight[chosen].mean()
+    return ms.fit_perceptual_mapping(source, target, base_weight=weight)
 
 
 def _fit_balanced(ms, sample_groups, perceptual=False):

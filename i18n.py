@@ -131,6 +131,7 @@ ZH = {
     "Ctrl+Y redo": "Ctrl+Y 重做",
     "Esc exit": "Esc 退出",
     "LUT Mode": "LUT 模式",
+    "Delete": "删除",
     "Shared": "共享",
     "Own LUT": "独立 LUT",
     "Shared LUT": "共享 LUT",
