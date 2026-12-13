@@ -3377,8 +3377,7 @@ class MainWindow(QMainWindow):
         event = self.status.event
         text = getattr(self, "_state_text", "")
         if event:
-            stale = bool(self.project and not self.project.is_current())
-            text = (tr("Out of date") + " · " if stale else "") + tr(event)
+            text = tr(event)
         self.view_info.setText(text)
         self.view_info.setToolTip(self.view_info.text())
 
@@ -4355,7 +4354,7 @@ class MainWindow(QMainWindow):
             self._update_scan_item(affected)
         self._refresh_color_metrics()
         self._update_edit_menu()
-        self._set_state_text("Out of date · sampling mask changed · rerun needed")
+        self._set_state_text("Sampling mask changed · rerun needed")
         if not automatic:
             self.status.setText("Sampling mask saved. Run Color Match to update the LUT and corrections")
             self._queue_prepare_soon(scan)
@@ -5354,7 +5353,7 @@ class MainWindow(QMainWindow):
         self._set_state_text(
             ("Previous result · new match failed · " if showing_previous else
              "Previous result · rerun needed · " if not self.project.is_current() and source != Path(scan["path"])
-             else "Out of date · " if not self.project.is_current() else "")
+             else "")
             + (f"Ref: {state.get('inliers', 0)} inliers · {state.get('inlier_ratio', 0):.2f}"
                if state.get("status") == "aligned" else state.get("error", "Choose a reference or review the scan"))
         )
