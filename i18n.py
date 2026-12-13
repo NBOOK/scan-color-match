@@ -475,6 +475,9 @@ PATTERNS = [
     # Engine progress
     (r"Aligning with up to (\d+) workers", "正在对齐，最多 {0} 个并行任务"),
     (r"([\d.]+) GB image-memory budget", "图像内存预算 {0} GB"),
+    (r"Loading saved alignments with up to (\d+) workers", "正在读取已有的对齐结果，最多 {0} 个并行任务"),
+    (r"Alignment ready for (.+)", "{0} 的对齐结果已就绪"),
+    (r"Checked a reference of (.+)", "已核对 {0} 的一张参考图"),
     (r"Aligned (.+)", "已对齐 {0}"),
     (r"Correcting with (\d+) scan process\(es\) × (\d+) shared-memory band process\(es\)",
      "正在校正：{0} 个扫图进程 × {1} 个共享内存分块进程"),
