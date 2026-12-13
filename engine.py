@@ -3153,6 +3153,9 @@ def _export_preview(project, scan: dict, output: Path, result_path: Path) -> Non
     sheet.save(output.with_name(output.stem + "-preview.jpg"), quality=92)
 
 
+_EXPORT_NAMES = threading.Lock()
+
+
 def export_scan(project, scan: dict, destination: Path, image_format: str,
                 include_report: bool = False, include_preview: bool = False) -> Path:
     if not project.is_current() or scan.get("local_dirty"):
@@ -3170,20 +3173,26 @@ def export_scan(project, scan: dict, destination: Path, image_format: str,
     destination.mkdir(parents=True, exist_ok=True)
     extension = ".webp" if image_format.lower() == "webp" else ".png"
     stem = Path(scan["path"]).stem + "-color-matched"
-    output = destination / f"{stem}{extension}"
-    suffix = 2
-    while (output.exists()
-           or (include_report and output.with_suffix(".json").exists())
-           or (include_preview and output.with_name(output.stem + "-preview.jpg").exists())):
-        output = destination / f"{stem}-{suffix}{extension}"
-        suffix += 1
+    with _EXPORT_NAMES:         # exports may run side by side: claim the name before encoding
+        output = destination / f"{stem}{extension}"
+        suffix = 2
+        while (output.exists()
+               or (include_report and output.with_suffix(".json").exists())
+               or (include_preview and output.with_name(output.stem + "-preview.jpg").exists())):
+            output = destination / f"{stem}-{suffix}{extension}"
+            suffix += 1
+        output.touch()
     # Cached results are stored uncompressed for speed: always encode the export properly.
     with Image.open(source) as image:
-        kwargs = ({"lossless": True, "method": 6} if extension == ".webp" else {"compress_level": 6})
+        kwargs = ({"lossless": True, "method": 6} if extension == ".webp" else {"compress_level": 4})
         for key in ("icc_profile", "dpi"):
             if image.info.get(key):
                 kwargs[key] = image.info[key]
-        image.save(output, format="WEBP" if extension == ".webp" else "PNG", **kwargs)
+        try:
+            image.save(output, format="WEBP" if extension == ".webp" else "PNG", **kwargs)
+        except BaseException:
+            output.unlink(missing_ok=True)
+            raise
     if include_report:
         report_path = run / "report.json"
         if report_path.exists():
