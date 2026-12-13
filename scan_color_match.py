@@ -209,6 +209,7 @@ LAYER_OVERLAY_ROLE = int(Qt.ItemDataRole.UserRole) + 4
 LAYER_RESULT_VIEW_ROLE = int(Qt.ItemDataRole.UserRole) + 5
 LAYER_STRENGTH_ROLE = int(Qt.ItemDataRole.UserRole) + 6
 LAYER_STRENGTH_MAX_ROLE = int(Qt.ItemDataRole.UserRole) + 7
+PREPARE_WORKERS = max(1, min(3, os.cpu_count() or 1))     # scans prepared side by side in the background
 # The strength box of a layer row: wide enough for "500%"; the editor covers it exactly.
 STRENGTH_BOX_WIDTH = 50
 STRENGTH_BOX_RIGHT = 29   # room for the delete cross
@@ -2820,8 +2821,9 @@ class MainWindow(QMainWindow):
         self._reference_transform = None
         self._passive_cache = (None, None)
         self._prepare_queue = []          # [scan id, whether to look for different content]
-        self._prepare_active = None
+        self._prepare_active = set()      # scans being prepared right now (several side by side)
         self._prepare_cancels = {}
+        self._prepare_pool = ThreadPoolExecutor(max_workers=PREPARE_WORKERS, thread_name_prefix="scan-prepare")
         self._prepare_failed = {}         # scan id -> signature of the inputs that failed
         self._prepared_basis = {}         # scan id -> (inputs but masks, merged mask, signature) sampled
         self._prepare_soon = set()
@@ -4605,7 +4607,7 @@ class MainWindow(QMainWindow):
             signature = self._safe_prepare_signature(scan)
             if signature and engine.load_prepared_points(self.project.directory, scan["id"],
                                                          signature) is not None:
-                if self._prepare_active == scan["id"]:
+                if scan["id"] in self._prepare_active:
                     self._prepare_cancels[scan["id"]].set()     # its inputs are stale now
                 self._prepare_queue = [entry for entry in self._prepare_queue if entry[0] != scan["id"]]
                 return
@@ -4615,7 +4617,7 @@ class MainWindow(QMainWindow):
             if (signature and basis and now and basis[:2] == now
                     and engine.alias_prepared_points(self.project.directory, scan["id"], basis[2], signature)):
                 self._prepared_basis[scan["id"]] = (*now, signature)
-                if self._prepare_active == scan["id"]:
+                if scan["id"] in self._prepare_active:
                     self._prepare_cancels[scan["id"]].set()
                 self._prepare_queue = [entry for entry in self._prepare_queue if entry[0] != scan["id"]]
                 return
@@ -4625,7 +4627,7 @@ class MainWindow(QMainWindow):
                 break
         else:
             self._prepare_queue.append([scan["id"], detect])
-        if self._prepare_active == scan["id"]:
+        if scan["id"] in self._prepare_active:
             self._prepare_cancels[scan["id"]].set()     # its inputs changed: start over
         self._prepare_next()
 
@@ -4656,24 +4658,30 @@ class MainWindow(QMainWindow):
                 self._queue_prepare(scan, False if scan.get("auto_masked") else None)
 
     def _prepare_next(self):
-        if self._prepare_active or not self._prepare_queue or not self.project:
+        if not self.project or (self.task and self.task.isRunning()):
             return
-        if self.task and self.task.isRunning():
-            return
-        scan_id, detect = self._prepare_queue.pop(0)
-        scan = next((item for item in self.project.data["scans"] if item["id"] == scan_id), None)
-        if scan is None or not scan["refs"] or not scan["path"]:
-            self._prepare_next()
-            return
-        try:
-            signature = engine.prepare_signature(self.project, scan)
-        except OSError:
-            self._prepare_next()
-            return
+        while self._prepare_queue and len(self._prepare_active) < PREPARE_WORKERS:
+            # A scan already being prepared waits for that to end (its inputs changed meanwhile).
+            index = next((position for position, entry in enumerate(self._prepare_queue)
+                          if entry[0] not in self._prepare_active), None)
+            if index is None:
+                return
+            scan_id, detect = self._prepare_queue.pop(index)
+            scan = next((item for item in self.project.data["scans"] if item["id"] == scan_id), None)
+            if scan is None or not scan["refs"] or not scan["path"]:
+                continue
+            try:
+                signature = engine.prepare_signature(self.project, scan)
+            except OSError:
+                continue
+            self._start_prepare(scan, detect, signature)
+
+    def _start_prepare(self, scan, detect, signature):
+        scan_id = scan["id"]
         snapshot, directory = copy.deepcopy(scan), self.project.directory
         cancel = threading.Event()
         self._prepare_cancels[scan_id] = cancel
-        self._prepare_active = scan_id
+        self._prepare_active.add(scan_id)
         self.status.setText(f"Preparing {Path(scan['path']).name}: aligning, comparing, sampling...")
 
         def job():
@@ -4685,7 +4693,7 @@ class MainWindow(QMainWindow):
                 return "error", str(exc)
 
         def done(outcome):
-            self._prepare_active = None
+            self._prepare_active.discard(scan_id)
             self._prepare_cancels.pop(scan_id, None)
             try:
                 self._prepare_apply(scan_id, detect, signature, directory, outcome)
@@ -4693,7 +4701,7 @@ class MainWindow(QMainWindow):
                 self._prepare_next()
                 self._start_run_if_prepared()
 
-        self._in_background(("prepare", scan_id), job, done)
+        self._in_background(("prepare", scan_id), job, done, self._prepare_pool)
 
     def _prepare_apply(self, scan_id, detect, signature, directory, outcome):
         status, payload = outcome
@@ -5099,7 +5107,7 @@ class MainWindow(QMainWindow):
         self._refresh_ref()
         self._refresh_layer()
 
-    def _in_background(self, key, job, done):
+    def _in_background(self, key, job, done, pool=None):
         """Run ``job`` on the loader pool once per key; call ``done(result)`` on the GUI thread."""
         if key in self._loading:
             return
@@ -5117,7 +5125,7 @@ class MainWindow(QMainWindow):
                 self._loader_bridge.call.emit(deliver)
             except RuntimeError:
                 pass  # the window is gone
-        self._loader.submit(job).add_done_callback(finished)
+        (pool or self._loader).submit(job).add_done_callback(finished)
 
     def _display_source(self, scan):
         """The file the scan preview shows (as chosen by _refresh_image)."""
