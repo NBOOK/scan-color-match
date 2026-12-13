@@ -276,6 +276,7 @@ ZH = {
     "exclusions": "排除遮罩",
     "use only mask": "仅用遮罩",
     "sampling mask changed": "取样遮罩已修改",
+    "Sampling mask changed": "取样遮罩已修改",
     "Choose a reference or review the scan": "选择一张参考图，或检查扫图",
     "ΔE76: out of date": "ΔE76：已过期",
     "Selected layer ΔE76: use Refine All to measure its effect": "所选图层 ΔE76：请先“全部精修”再测量效果",
