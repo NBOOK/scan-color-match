@@ -6732,17 +6732,28 @@ class MainWindow(QMainWindow):
                 jobs.append((shadow_scan, ref, unique + ".png"))
 
         def operation(cancel, progress):
-            saved, failed = [], []
-            for index, (shadow_scan, ref, name) in enumerate(jobs):
+            saved, failed, finished = [], [], {"count": 0}
+
+            def one(job):
+                shadow_scan, ref, name = job
                 engine._check_cancel(cancel)
-                progress(index, len(jobs), f"Exporting {Path(ref['path']).name}")
                 try:
-                    saved.append(str(engine.export_aligned_reference(
-                        shadow, shadow_scan, ref, Path(directory), name, cancel)))
+                    return str(engine.export_aligned_reference(
+                        shadow, shadow_scan, ref, Path(directory), name, cancel)), None
                 except InterruptedError:
                     raise
                 except Exception as exc:
-                    failed.append(f"{Path(ref['path']).name}: {exc}")
+                    return None, f"{Path(ref['path']).name}: {exc}"
+
+            # Aligning and warping are OpenCV work that runs in parallel for separate images.
+            with ThreadPoolExecutor(max_workers=max(1, min(3, os.cpu_count() or 1, len(jobs)))) as pool:
+                for job, (path, error) in zip(jobs, pool.map(one, jobs)):
+                    finished["count"] += 1
+                    progress(finished["count"], len(jobs), f"Exporting {Path(job[1]['path']).name}")
+                    if error:
+                        failed.append(error)
+                    else:
+                        saved.append(path)
             progress(len(jobs), len(jobs), "Done")
             return saved, failed
 
@@ -6777,7 +6788,7 @@ class MainWindow(QMainWindow):
         patch_cache = self._render_patch_cache
 
         def operation(cancel, progress):
-            saved, failed, updates = [], [], {}
+            saved, failed, updates, encode = [], [], {}, []
             for index, scan_id in enumerate(scan_ids):
                 engine._check_cancel(cancel)
                 scan = shadow.scan(scan_id)
@@ -6791,12 +6802,30 @@ class MainWindow(QMainWindow):
                         scan["local_output"] = output
                         scan["local_dirty"] = False
                         updates[scan_id] = (signatures[scan_id], output, None)
-                    progress(index + 1, len(scan_ids), f"Exporting {Path(scan['path']).name}")
-                    saved.append(str(engine.export_scan(
-                        shadow, scan, Path(directory), "png", include_report, include_preview
-                    )))
+                    encode.append(scan)
                 except Exception as exc:
                     failed.append(f"{Path(scan['path']).name}: {exc}")
+            # Saving is mostly compression, which runs in parallel for separate images.
+            finished = {"count": 0}
+
+            def save(scan):
+                engine._check_cancel(cancel)
+                try:
+                    return str(engine.export_scan(shadow, scan, Path(directory), "png",
+                                                  include_report, include_preview)), None
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    return None, f"{Path(scan['path']).name}: {exc}"
+
+            with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1, len(encode)))) as pool:
+                for scan, (path, error) in zip(encode, pool.map(save, encode)):
+                    finished["count"] += 1
+                    progress(finished["count"], len(encode), f"Exporting {Path(scan['path']).name}")
+                    if error:
+                        failed.append(error)
+                    else:
+                        saved.append(path)
             return saved, failed, updates, project.directory
 
         self._start_task(operation, lambda result: self._export_complete(result, clear_after=clear_after))
