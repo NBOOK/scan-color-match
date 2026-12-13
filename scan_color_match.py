@@ -209,7 +209,7 @@ LAYER_OVERLAY_ROLE = int(Qt.ItemDataRole.UserRole) + 4
 LAYER_RESULT_VIEW_ROLE = int(Qt.ItemDataRole.UserRole) + 5
 LAYER_STRENGTH_ROLE = int(Qt.ItemDataRole.UserRole) + 6
 LAYER_STRENGTH_MAX_ROLE = int(Qt.ItemDataRole.UserRole) + 7
-PREPARE_WORKERS = max(1, min(3, os.cpu_count() or 1))     # scans prepared side by side in the background
+PREPARE_WORKERS = max(1, min(4, os.cpu_count() or 1))     # scans prepared side by side in the background
 # The strength box of a layer row: wide enough for "500%"; the editor covers it exactly.
 STRENGTH_BOX_WIDTH = 50
 STRENGTH_BOX_RIGHT = 29   # room for the delete cross
