@@ -6735,7 +6735,7 @@ class MainWindow(QMainWindow):
             saved, failed = [], []
             for index, (shadow_scan, ref, name) in enumerate(jobs):
                 engine._check_cancel(cancel)
-                progress(index, len(jobs), f"Exporting aligned reference {Path(ref['path']).name}")
+                progress(index, len(jobs), f"Exporting {Path(ref['path']).name}")
                 try:
                     saved.append(str(engine.export_aligned_reference(
                         shadow, shadow_scan, ref, Path(directory), name, cancel)))
