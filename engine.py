@@ -1775,8 +1775,14 @@ def _run_project_parallel(data: dict, directory: Path, cancel: threading.Event, 
     workers = min(8, os.cpu_count() or 1, len(all_scans))
     memory_gate = _MemoryGate(_working_memory_budget(), cancel)
     weights = {scan["id"]: _scan_memory_weight(scan) for scan in all_scans}
-    tracker.set(("align", all_scans[0]["id"]), 0, f"Aligning with up to {workers} workers · "
-                f"{memory_gate.budget / 1e9:.1f} GB image-memory budget")
+    all_saved = all(
+        previous and previous[1].get(ref["id"], {}).get("alignment_signature")
+        and (previous[0] / "align" / f"{ref['id']}.npy").exists()
+        for scan in all_scans for ref in scan["refs"] if ref.get("enabled", True))
+    tracker.set(("align", all_scans[0]["id"]), 0,
+                (f"Loading saved alignments with up to {workers} workers · " if all_saved
+                 else f"Aligning with up to {workers} workers · ")
+                + f"{memory_gate.budget / 1e9:.1f} GB image-memory budget")
 
     def align_job(scan):
         enabled = max(1, sum(ref.get("enabled", True) for ref in scan["refs"]))
@@ -1785,7 +1791,7 @@ def _run_project_parallel(data: dict, directory: Path, cancel: threading.Event, 
         def ref_done():
             counter["done"] += 1
             tracker.set(("align", scan["id"]), .2 + .8 * counter["done"] / enabled,
-                        f"Aligned a reference of {Path(scan['path']).name}")
+                        f"Checked a reference of {Path(scan['path']).name}")
         return _align_scan(ms, scan, run_dir, cancel, previous, ref_done,
                            detect=bool(data.get("auto_mask", True)))
 
@@ -1800,7 +1806,10 @@ def _run_project_parallel(data: dict, directory: Path, cancel: threading.Event, 
                 group_refs[scan_id] = successful_refs
             report["scans"][scan_id] = scan_report
             report["references"].update(reference_report)
-            tracker.set(("align", scan_id), 1, f"Aligned {Path(futures[future]['path']).name}")
+            fresh = any(not info.get("alignment_reused") for info in reference_report.values()
+                        if info.get("status") == "aligned")
+            tracker.set(("align", scan_id), 1,
+                        f"{'Aligned' if fresh else 'Alignment ready for'} {Path(futures[future]['path']).name}")
     _check_cancel(cancel)
     shared_ids = [
         scan["id"] for scan in all_scans if scan["id"] in groups
