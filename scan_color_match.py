@@ -2917,10 +2917,10 @@ class MainWindow(QMainWindow):
         self.menu_batch_import = menu_action(file_menu, "Batch Import (ordered pairs)...", self.batch_import)
         file_menu.addSeparator()
         export_menu = file_menu.addMenu(tr("Export"))
-        self.menu_export_current = menu_action(export_menu, "Export Current...", self.export_current, "Ctrl+E")
-        self.menu_export_all = menu_action(export_menu, "Export All...", self.export_all)
-        export_menu.addSeparator()
-        aligned_menu = export_menu.addMenu(tr("Export Aligned Reference"))
+        scans_menu = export_menu.addMenu(tr("Scans"))
+        self.menu_export_current = menu_action(scans_menu, "Current Scan...", self.export_current, "Ctrl+E")
+        self.menu_export_all = menu_action(scans_menu, "All Scans...", self.export_all)
+        aligned_menu = export_menu.addMenu(tr("Aligned References"))
         self.menu_export_aligned = menu_action(aligned_menu, "Current References...",
                                                self.export_aligned_reference)
         self.menu_export_aligned_all = menu_action(aligned_menu, "All References...",
