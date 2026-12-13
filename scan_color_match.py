@@ -6754,7 +6754,7 @@ class MainWindow(QMainWindow):
                     return None, f"{Path(ref['path']).name}: {exc}"
 
             # Aligning and warping are OpenCV work that runs in parallel for separate images.
-            with ThreadPoolExecutor(max_workers=max(1, min(3, os.cpu_count() or 1, len(jobs)))) as pool:
+            with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1, len(jobs)))) as pool:
                 for job, (path, error) in zip(jobs, pool.map(one, jobs)):
                     finished["count"] += 1
                     progress(finished["count"], len(jobs), f"Exporting {Path(job[1]['path']).name}")
