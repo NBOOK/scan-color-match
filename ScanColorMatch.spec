@@ -2,13 +2,19 @@
 #   ScanColorMatch.exe      the interface (no console window)
 #   ScanColorMatch-cli.exe  the command line (output in the terminal, real exit codes)
 # Both share one set of libraries, so the second program costs a few MB.
+import os
+from pathlib import Path
+
+version_file = Path(workpath) / "release-version.txt"
+version_file.write_text(os.environ.get("SCM_VERSION", "dev"), encoding="utf-8")
+
 a = Analysis(
     ["scan_color_match.py", "scan_color_match_cli.py"],
     pathex=["."],
     # The program's own modules sit next to the entry scripts; name them explicitly.
-    hiddenimports=["engine", "i18n", "project", "calibration_worker"],
+    hiddenimports=["engine", "i18n", "project", "calibration_worker", "updater"],
     # The colour engine loads this file by path, so it ships as a file too.
-    datas=[("match_scan_to_reference.py", ".")],
+    datas=[("match_scan_to_reference.py", "."), (str(version_file), ".")],
 )
 pyz = PYZ(a.pure)
 

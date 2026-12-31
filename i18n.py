@@ -30,6 +30,21 @@ ZH = {
     "File": "文件",
     "Edit": "编辑",
     "Help": "帮助",
+    "Updates": "软件更新",
+    "Current version: {0}": "当前版本：{0}",
+    "Check for Updates...": "检查更新...",
+    "Check for updates on startup": "启动时自动检查更新",
+    "Checking for updates...": "正在检查更新……",
+    "Could not check for updates": "检查更新失败",
+    "Latest release: {0}. Open GitHub? Source files will not be replaced.":
+        "最新正式版为 {0}。打开 GitHub 发布页？本地源码会保留。",
+    "Up to date ({0})": "已是最新版本（{0}）",
+    "Update from {0} to {1}? The app will download the update and restart.":
+        "从 {0} 更新到 {1}？确认后将自动下载、安装并重启程序。",
+    "Downloading update...": "正在下载更新……",
+    "Verifying and unpacking...": "正在校验并解压……",
+    "Update failed": "更新失败",
+    "A task is running. Try updating again when it finishes.": "当前有任务在运行，请在完成后重新更新。",
     "Language": "语言",
     "New Project...": "新建项目...",
     "Open Project...": "打开项目...",
@@ -138,19 +153,13 @@ ZH = {
     "Show mask": "显示遮罩",
     "Show sample points": "显示采样点",
     "Auto mask": "自动遮罩",
-    "Compute": "计算",
-    "Skip": "不计算",
-    "Look for content the scan has and the reference lacks (balloons, titles, logos) by itself, for every scan":
-        "自动查找扫图上有而参考图上没有的内容（气泡、标题、徽标），对所有扫图生效",
-    "Use auto mask": "使用自动遮罩",
-    "Look for content the scan has and the reference lacks (balloons, titles, logos) by itself, for every scan. Off: nothing is detected; alignment and sampling still run":
-        "自动查找扫图上有而参考图上没有的内容（气泡、标题、徽标），对所有扫图生效。关闭后不再检测，对齐和采样照常进行",
-    "Leave the detected areas out of sampling for this scan only (shown red; erase what should be used). Off: this scan ignores them":
-        "仅对这张扫图：把检测到的区域排除在取样之外（显示为红色，需要使用的部分用橡皮擦掉）。关闭后这张扫图不使用它们",
-    "Mark the pixels the LUT is fitted on, in both previews": "在两个预览里标出用于拟合 LUT 的像素",
-    "Regenerate auto mask": "重新生成遮罩",
-    "Preparing scans first (aligning, finding different content); the run starts when they are ready":
-        "先准备扫图（对齐、查找不一致内容），完成后自动开始运行",
+    "Auto mask enabled": "已开启当前参考图的自动遮罩",
+    "Auto mask disabled": "已关闭当前参考图的自动遮罩",
+    "Toggle the auto mask for this reference. Painted masks are kept.":
+        "开启或关闭当前参考图的自动遮罩，保留手绘遮罩",
+    "No differences to mask": "没有需要遮罩的差异区域",
+    "Show the LUT samples in both previews. Hold Space to hide sample points and masks.": "在两个预览里标出用于拟合 LUT 的像素。按住空格键可同时隐藏采样点和遮罩。",
+    "Color matching will start when preparation finishes": "准备完成后自动开始校色",
     "Rectangle": "矩形",
     "Polygon": "多边形",
     "Brush": "画笔",
@@ -441,7 +450,8 @@ PATTERNS = [
     (r'Aligned a reference of (.+)', '已对齐 {0} 的一张参考图'),
     (r"Added (\d+) scan\(s\)", "已添加 {0} 张扫图"),
     (r"Added (\d+) reference\(s\)", "已添加 {0} 张参考图"),
-    (r"Preparing (.+): aligning, comparing, sampling\.\.\.", "正在准备 {0}：对齐、比较、取样……"),
+    (r"Aligning and sampling (.+)\.\.\.", "正在对齐并采样 {0}……"),
+    (r"Computing mask for (.+)\.\.\.", "正在计算 {0} 的遮罩……"),
     (r"Prepared (.+)", "已准备 {0}"),
     (r"Could not prepare (.+?): (.*)", "无法准备 {0}：{1}"),
     (r"Marked content that differs from the reference in (.+?); erase what should be used",
@@ -565,8 +575,8 @@ QUICK_START_ZH = (
     "<p><b>2.</b> 把一张或多张扫图拖到左侧列表。选中一张扫图，再把它的参考图拖到“参考图”列表，文件名不需要一致。"
     "向预览拖入单张图片会替换当前选中的图片；没有选中时则添加。</p>"
     "<p><b>3.</b> 选择“共享”或“独立 LUT”，然后点“运行校色”。没有参考图的扫图使用共享 LUT。"
-    "添加参考图后，程序会在后台自动对齐，并把参考图上没有的内容（气泡、标题、徽标）自动标成红色；"
-    "需要使用的部分用橡皮擦掉，也可以关掉“自动遮罩”或“使用自动遮罩”。“显示采样点”会标出用于拟合 LUT 的像素。"
+    "添加参考图后，程序会在后台自动对齐，成功后默认显示采样点。点“显示采样点”可关闭。按住空格键可同时隐藏采样点和遮罩，松开后恢复。"
+    "右侧“自动遮罩”默认不计算。每次点击只计算当前页，同时打开“显示遮罩”。重新计算会保留手绘部分。"
     "如果参考图只有一部分和扫图对应，在任一预览上选“取样遮罩”下的“多边形”“画笔”“橡皮擦”工具：排除水印或对不上的内容，"
     "或切换到“仅用选区”并涂出对应的部分。遮罩只限制训练样本，LUT 仍然作用于整张扫图。"
     "如果对齐失败，先把参考图裁切到与扫图对应的部分再添加。</p>"

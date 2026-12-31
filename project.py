@@ -50,6 +50,16 @@ class Project:
             data = json.load(handle)
         if data.get("version") != 1 or not isinstance(data.get("scans"), list):
             raise ValueError("Unsupported project format")
+        # The old union cannot be separated reliably when several references
+        # contributed. Keep its asset for recovery instead of assigning it to all.
+        for scan in data["scans"]:
+            if scan.get("auto_mask"):
+                legacy = {key: scan.pop(key) for key in ("auto_mask", "auto_mask_digest", "auto_use")
+                          if key in scan}
+                if len(scan["refs"]) == 1 and not scan["refs"][0].get("auto_mask"):
+                    scan["refs"][0].update(legacy)
+                else:
+                    scan["legacy_auto_mask"] = legacy
         project = cls(directory, data)
         run = data.get("active_run")
         if run and "input_signature" not in run and run.get("revision") == data.get("calibration_revision"):
@@ -264,12 +274,8 @@ class Project:
             raise
         return True
 
-    def set_scan_auto_mask(self, scan: dict, mask) -> bool:
-        """Commit the detected, scan-coordinate layer of content the reference lacks.
-
-        It lives apart from the painted mask so it can be switched off for one scan
-        (``auto_use``) and recomputed without touching what the user painted.
-        """
+    def set_ref_auto_mask(self, scan: dict, ref: dict, mask) -> bool:
+        """Keep each reference's detection in scan coordinates, separate from paint."""
         import numpy as np
         from PIL import Image
         with Image.open(scan["path"]) as image:
@@ -277,14 +283,14 @@ class Project:
         mask = np.asarray(mask)
         if mask.shape != expected:
             raise ValueError("Auto mask size differs from the scan")
-        previous = {key: scan[key] for key in ("auto_mask", "auto_mask_digest") if key in scan}
+        previous = {key: ref[key] for key in ("auto_mask", "auto_mask_digest") if key in ref}
         replacement = {}
         if np.any(mask):
             buffer = io.BytesIO()
             Image.fromarray(((mask > 0).view(np.uint8) * np.uint8(255)), "L").save(buffer, format="PNG", compress_level=1)
             contents = buffer.getvalue()
             digest = hashlib.sha256(contents).hexdigest()
-            relative = f"assets/scan-auto-masks/{scan['id']}-{digest}.png"
+            relative = f"assets/scan-auto-masks/{ref['id']}-{digest}.png"
             target = self.directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists():
@@ -295,37 +301,47 @@ class Project:
         if replacement == previous:
             return False
         for key in ("auto_mask", "auto_mask_digest"):
-            scan.pop(key, None)
-        scan.update(replacement)
+            ref.pop(key, None)
+        ref.update(replacement)
         revision = self.data["calibration_revision"]
         try:
-            if scan.get("auto_use", True):
+            if ref.get("auto_use", True):
                 self.invalidate()
             else:
                 self.save()
         except Exception:
             for key in ("auto_mask", "auto_mask_digest"):
-                scan.pop(key, None)
-            scan.update(previous)
+                ref.pop(key, None)
+            ref.update(previous)
             self.data["calibration_revision"] = revision
             raise
         return True
 
-    def set_scan_auto_use(self, scan: dict, use: bool) -> bool:
-        """Whether this scan's detected layer is applied (it is kept either way)."""
-        if scan.get("auto_use", True) == bool(use):
+    def set_ref_auto_use(self, ref: dict, use: bool) -> bool:
+        """Whether this ref's detected layer is applied (it is kept either way)."""
+        if ref.get("auto_use", True) == bool(use):
             return False
-        scan["auto_use"] = bool(use)
-        if scan.get("auto_mask"):
-            self.invalidate()
-        else:
-            self.save()
+        previous = ref.get("auto_use")
+        revision = self.data["calibration_revision"]
+        ref["auto_use"] = bool(use)
+        try:
+            if ref.get("auto_mask"):
+                self.invalidate()
+            else:
+                self.save()
+        except Exception:
+            if previous is None:
+                ref.pop("auto_use", None)
+            else:
+                ref["auto_use"] = previous
+            self.data["calibration_revision"] = revision
+            raise
         return True
 
-    def scan_auto_signature(self, scan: dict):
-        if not scan.get("auto_mask") or not scan.get("auto_use", True):
+    def ref_auto_signature(self, ref: dict):
+        if not ref.get("auto_mask") or not ref.get("auto_use", True):
             return None
-        return (scan["auto_mask"], scan.get("auto_mask_digest"))
+        return (ref["auto_mask"], ref.get("auto_mask_digest"))
 
     def run_dir(self) -> Path | None:
         run = self.data.get("active_run")
@@ -346,9 +362,9 @@ class Project:
             **({"follow": scan.get("follow")} if scan["mode"] == "follow" else {}),
             "include_shared": scan.get("include_shared", False),
             **({"exclude_mask": self.scan_exclusion_signature(scan)} if scan.get("exclude_mask") else {}),
-            **({"auto_mask": self.scan_auto_signature(scan)} if self.scan_auto_signature(scan) else {}),
             "refs": [{"id": ref["id"], "path": ref["path"],
                       "enabled": ref.get("enabled", True),
+                      **({"auto_mask": self.ref_auto_signature(ref)} if self.ref_auto_signature(ref) else {}),
                       **({"exclude_mask": self.exclusion_signature(ref)}
                          if ref.get("exclude_mask") else {})}
                      for ref in scan["refs"]],

@@ -28,7 +28,7 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = None      # large scans are expected: no decompression-bomb limit
 from PySide6 import QtGui, QtWidgets
 from PySide6.QtCore import (Qt, QObject, QThread, Signal, QRectF, QPointF, QEvent, QTimer, QSize,
-                            QStandardPaths, QSettings, QLocale)
+                            QStandardPaths, QSettings, QLocale, QUrl)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QImage, QPainter,
                            QPainterPath, QPen, QPixmap, QRadialGradient, QTransform)
 from PySide6.QtWidgets import (
@@ -41,12 +41,13 @@ from PySide6.QtWidgets import (
 )
 
 try:  # Package execution: python -m ...
-    from . import engine, i18n
+    from . import engine, i18n, updater
     from .calibration_worker import run_calibration
     from .project import Project
 except ImportError:  # Direct entry point: python scan_color_match.py
     import engine
     import i18n
+    import updater
     from calibration_worker import run_calibration
     from project import Project
 
@@ -172,9 +173,11 @@ QUICK_START_HTML = (
             "Dropping one image on a preview replaces its selected image; if none is selected, it adds one.</p>"
             "<p><b>3.</b> Choose Shared or Own LUT, then click Run Color Match. Scans without "
             "references use the shared LUT. As soon as a reference is added, the scan is aligned in "
-            "the background and content the reference lacks (balloons, titles, logos) is marked "
-            "red automatically; erase what should be used, or turn off Auto mask / Use auto mask. "
-            "Show sample points displays the pixels the LUT is fitted on. When only part of a "
+            "the background. Sample points appear by default after alignment. Click Show sample "
+            "points to hide them. Hold Space to temporarily hide sample points and masks. "
+            "Auto mask runs only when clicked, once for this scan, and turns "
+            "on Show mask. Repeating it replaces detected areas and keeps your painted mask. "
+            "When only part of a "
             "reference matches the scan, pick a mask tool (Polygon / Paint / Erase) under Sampling Mask and draw on either preview: exclude watermarks or "
             "unmatched content, or switch to Inclusion and paint the matching part. The mask "
             "limits training samples, but the resulting LUT still covers the full scan. If "
@@ -1331,6 +1334,7 @@ class LiveStrokePreview:
 
 
 class ImageView(QGraphicsView):
+    cursorMoved = Signal(object)  # relative position in the image, or None
     stroke = Signal(list, bool)
     strokeMoved = Signal(list, bool, int)   # live stroke so far (empty: the stroke ended)
     polygonSelected = Signal(list, int, int)
@@ -1369,6 +1373,21 @@ class ImageView(QGraphicsView):
         self.points_item = QGraphicsPixmapItem()    # where the samples of the LUT fit are
         self.points_item.setZValue(4.95)
         self.scene().addItem(self.points_item)
+        # Keep the pixel under the cursor visible through the centre of the crosshair.
+        crosshair = QPainterPath()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            crosshair.moveTo(dx * 3, dy * 3)
+            crosshair.lineTo(dx * 10, dy * 10)
+        self.crosshair = QGraphicsPathItem(crosshair)
+        self.crosshair.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        self.crosshair.setPen(QPen(QColor(0, 0, 0, 100), 3, Qt.SolidLine, Qt.FlatCap))
+        self.crosshair.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.crosshair.setZValue(21)
+        accent = QGraphicsPathItem(crosshair, self.crosshair)
+        accent.setPen(QPen(Qt.GlobalColor.white, 1, Qt.SolidLine, Qt.FlatCap))
+        accent.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.crosshair.hide()
+        self.scene().addItem(self.crosshair)
         self.mask_display_item = QGraphicsPixmapItem()
         self.mask_display_item.setZValue(5.5)
         self.mask_display_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
@@ -1436,7 +1455,7 @@ class ImageView(QGraphicsView):
         self.adjust_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.adjust_label.hide()
         self.setRenderHints(self.renderHints())
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setBackgroundBrush(QColor("#25282e"))
         self.setAcceptDrops(True)
@@ -1446,8 +1465,8 @@ class ImageView(QGraphicsView):
         self.points = []
         self.polygon_points: list[QPointF] = []
         self._syncing = False
-        self._middle_pan_at = None
-        self._pan_dragging = False
+        self._pan_at = None
+        self._pan_button = None
         self.hardness_adjustable = True     # sampling masks are hard-edged: no hardness
         self._brush_adjust_start = None
         self._brush_adjust_scene = None
@@ -1523,6 +1542,8 @@ class ImageView(QGraphicsView):
         if (key == self._current_image_key and not self._temporary_preview_active
                 and not self._live_tiles):
             return
+        self.crosshair.hide()
+        self.cursorMoved.emit(None)
         self._current_image_key = key
         self._temporary_preview_active = False
         self._preview_generation += 1
@@ -1763,6 +1784,24 @@ class ImageView(QGraphicsView):
         self.points_item.setTransform(QTransform.fromScale(
             self.source_size[0] / shape[1], self.source_size[1] / shape[0]))
 
+    def _track_cursor(self, position):
+        if self.mode != "pan":
+            return
+        point = self.mapToScene(position)
+        width, height = self.source_size
+        if 0 <= point.x() < width and 0 <= point.y() < height:
+            self.cursorMoved.emit(QPointF(point.x() / width, point.y() / height))
+        else:
+            self.cursorMoved.emit(None)
+
+    def show_crosshair(self, point):
+        if point is None or self.mode != "pan" or self.source_size == (0, 0):
+            self.crosshair.hide()
+            return
+        width, height = self.source_size
+        self.crosshair.setPos(point.x() * width, point.y() * height)
+        self.crosshair.show()
+
     def set_show_mask(self, visible: bool):
         self.show_mask = visible
         self._update_mask_visibility()
@@ -1779,7 +1818,7 @@ class ImageView(QGraphicsView):
         pen.setWidthF(radius * 2 * (2 - self.brush_hardness / 100))
         self.path_item.setPen(pen)
         self.brush_cursor.setRect(-radius, -radius, radius * 2, radius * 2)
-        if self.mode in {"paint", "erase"} and self._middle_pan_at is None:
+        if self.mode in {"paint", "erase"} and self._pan_at is None:
             self._apply_brush_cursor()
         self.set_brush_hardness(self.brush_hardness)
 
@@ -2233,10 +2272,13 @@ class ImageView(QGraphicsView):
         self._render_mask_preview()
 
     def set_mode(self, mode: str):
+        self.crosshair.hide()
+        self.cursorMoved.emit(None)
         if self.mode == "polygon" and mode != "polygon":
             self._clear_polygon()
         self.mode = mode
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag if mode == "pan" else QGraphicsView.DragMode.NoDrag)
+        self._pan_at = None
+        self._pan_button = None
         # Moving the brush invalidates many small scene regions. With a scaled
         # pixmap, Qt can rasterize those clipped regions on a slightly different
         # pixel grid, making the art appear to wobble beneath the cursor.
@@ -2258,7 +2300,7 @@ class ImageView(QGraphicsView):
         elif self.mode == "polygon":
             self.setCursor(Qt.CursorShape.CrossCursor)
         else:
-            self.unsetCursor()
+            self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def _clear_polygon(self):
         self.polygon_points.clear()
@@ -2364,10 +2406,15 @@ class ImageView(QGraphicsView):
             self.setCursor(Qt.CursorShape.BlankCursor)
             event.accept()
             return
-        if event.button() == Qt.MouseButton.MiddleButton:
-            self._middle_pan_at = event.position().toPoint()
-            self.setCursor(Qt.CursorShape.BlankCursor if self.mode in {"paint", "erase"}
-                           else Qt.CursorShape.ClosedHandCursor)
+        if self._pan_button is not None:
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.MiddleButton or (
+                event.button() == Qt.MouseButton.LeftButton and self.mode == "pan"):
+            self._pan_button = event.button()
+            self._pan_at = event.position().toPoint()
+            self._show_brush_cursor(False)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self.source_size != (0, 0):
@@ -2396,7 +2443,6 @@ class ImageView(QGraphicsView):
                 self._update_live_mask(self.mode == "erase")
                 event.accept()
                 return
-            self._pan_dragging = self.mode == "pan"
         super().mousePressEvent(event)
 
     def _update_stroke_preview(self):
@@ -2460,24 +2506,24 @@ class ImageView(QGraphicsView):
             self._brush_adjust_rebase = True
             event.accept()
             return
+        if self._pan_at is not None:
+            position = event.position().toPoint()
+            delta = position - self._pan_at
+            self._pan_at = position
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            self._view_touched = True
+            self._emit_view()
+            self._track_cursor(position)
+            event.accept()
+            return
         if self.mode in {"paint", "erase"} and self.source_size != (0, 0):
-            if self._middle_pan_at is None:
-                self._apply_brush_cursor()  # follows zoom and size changes
+            self._apply_brush_cursor()  # follows zoom and size changes
             if not self._ring_cursor_active:
                 self._set_brush_cursor_position(self._point(event))
                 self._show_brush_cursor(True)
                 if not self.points:
                     self._present_cursor()
-        if self._middle_pan_at is not None:
-            position = event.position().toPoint()
-            delta = position - self._middle_pan_at
-            self._middle_pan_at = position
-            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
-            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
-            self._view_touched = True
-            self._emit_view()
-            event.accept()
-            return
         if self.mode == "polygon" and self.source_size != (0, 0):
             self._update_polygon_preview(self._point(event),
                                          self._polygon_near_start(event.position().toPoint()))
@@ -2495,8 +2541,7 @@ class ImageView(QGraphicsView):
             event.accept()
             return
         super().mouseMoveEvent(event)
-        if self._pan_dragging:
-            self._emit_view()
+        self._track_cursor(event.position().toPoint())
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.mode == "polygon":
@@ -2518,8 +2563,9 @@ class ImageView(QGraphicsView):
             self.brushAdjustmentFinished.emit()
             event.accept()
             return
-        if event.button() == Qt.MouseButton.MiddleButton and self._middle_pan_at is not None:
-            self._middle_pan_at = None
+        if event.button() == self._pan_button:
+            self._pan_at = None
+            self._pan_button = None
             self._restore_tool_cursor()
             event.accept()
             return
@@ -2536,11 +2582,9 @@ class ImageView(QGraphicsView):
             return
         super().mouseReleaseEvent(event)
         self._view_touched = True
-        if self._pan_dragging:
-            self._emit_view()
-        self._pan_dragging = False
 
     def leaveEvent(self, event):
+        self.cursorMoved.emit(None)
         if self._brush_adjust_start is None:
             self._show_brush_cursor(False)
         super().leaveEvent(event)
@@ -2565,6 +2609,7 @@ class ImageView(QGraphicsView):
         self._apply_brush_cursor()
         self._view_touched = True
         self._emit_view()
+        self._track_cursor(cursor)
         event.accept()
 
     def _emit_view(self):
@@ -2820,8 +2865,9 @@ class MainWindow(QMainWindow):
         self._reference_mask_failures = set()
         self._reference_transform = None
         self._passive_cache = (None, None)
-        self._prepare_queue = []          # [scan id, whether to look for different content]
-        self._prepare_active = set()      # scans being prepared right now (several side by side)
+        self._prepare_queue = []          # [scan id, reference id to detect, or None for sampling]
+        self._prepare_active = {}         # scan id -> (input signature, detecting)
+        self._prepare_progress = False
         self._prepare_cancels = {}
         self._prepare_pool = ThreadPoolExecutor(max_workers=PREPARE_WORKERS, thread_name_prefix="scan-prepare")
         self._prepare_failed = {}         # scan id -> signature of the inputs that failed
@@ -2946,6 +2992,19 @@ class MainWindow(QMainWindow):
 
         help_menu = self.menuBar().addMenu(tr("Help"))
         menu_action(help_menu, "Quick Start...", self.show_quick_start, "F1")
+        help_menu.addSeparator()
+        installed = updater.installed_tag()
+        current = installed or updater.source_version()
+        menu_action(help_menu, tr("Current version: {0}").format(current)).setEnabled(False)
+        self.update_action = menu_action(help_menu, "Check for Updates...", self._check_updates)
+        if installed:
+            self.auto_update = menu_action(help_menu, "Check for updates on startup")
+            self.auto_update.setCheckable(True)
+            settings = QSettings("ScanColorMatch", "ScanColorMatch")
+            self.auto_update.setChecked(settings.value("checkUpdates", True, type=bool))
+            self.auto_update.toggled.connect(lambda value: settings.setValue("checkUpdates", value))
+            if self.auto_update.isChecked():
+                QTimer.singleShot(2000, self, lambda: self._check_updates(automatic=True))
         # Shown in both languages so it can always be found.
         language_menu = self.menuBar().addMenu("Language / 语言")
         self.language_actions = {}
@@ -2956,6 +3015,100 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda _checked=False, value=code: self._choose_language(value))
             language_menu.addAction(action)
             self.language_actions[code] = action
+
+    def _check_updates(self, automatic=False):
+        if not self.update_action.isEnabled() or (automatic and not self.auto_update.isChecked()):
+            return
+        self.update_action.setEnabled(False)
+        if not automatic:
+            self.status.setText("Checking for updates...")
+
+        def check():
+            try:
+                return updater.latest_release(), None
+            except Exception as exc:
+                return None, str(exc)
+
+        def checked(result):
+            self.update_action.setEnabled(True)
+            release, error = result
+            if error:
+                if not automatic:
+                    self._error(tr("Could not check for updates") + "\n" + error)
+                return
+            tag, current = release["tag_name"], updater.installed_tag()
+            if not current:
+                if QMessageBox.question(self, "Updates", tr(
+                        "Latest release: {0}. Open GitHub? Source files will not be replaced."
+                        ).format(tag)) == QMessageBox.StandardButton.Yes:
+                    QtGui.QDesktopServices.openUrl(QUrl(updater.RELEASES + "/latest"))
+                return
+            if updater.version(tag) <= updater.version(current):
+                if not automatic:
+                    QMessageBox.information(self, "Updates", tr("Up to date ({0})").format(current))
+                return
+            self._offer_update(release, current)
+
+        self._in_background(("update-check",), check, checked)
+
+    def _offer_update(self, release, current):
+        if not self.isVisible():
+            return
+        if (self._prepare_busy() or (self.task and self.task.isRunning())
+                or QApplication.activeModalWidget() is not None):
+            QTimer.singleShot(1500, self, lambda: self._offer_update(release, current))
+            return
+        prompt = tr("Update from {0} to {1}? The app will download the update and restart.")
+        if QMessageBox.question(self, "Updates", prompt.format(current, release["tag_name"]),
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        dialog = QtWidgets.QProgressDialog(tr("Downloading update..."), tr("Cancel"), 0, 100, self)
+        dialog.setWindowTitle(tr("Updates"))
+        dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        cancelled = threading.Event()
+        dialog.canceled.connect(cancelled.set)
+        self.update_action.setEnabled(False)
+
+        def progress(received, size):
+            if cancelled.is_set():
+                raise InterruptedError()
+            if received < size:
+                self._loader_bridge.call.emit(lambda: dialog.setValue(received * 100 // size))
+            elif not verifying.is_set():
+                verifying.set()
+                self._loader_bridge.call.emit(lambda: dialog.setLabelText(tr("Verifying and unpacking...")))
+
+        verifying = threading.Event()
+
+        def download():
+            try:
+                return updater.stage_release(release, Path(sys.executable).parent, progress), None
+            except Exception as exc:
+                return None, str(exc)
+
+        def downloaded(result):
+            stage, error = result
+            dialog.hide()
+            dialog.deleteLater()
+            self.update_action.setEnabled(True)
+            if not cancelled.is_set():
+                if error is not None:
+                    self._error(tr("Update failed") + "\n" + error)
+                elif self._prepare_busy() or (self.task and self.task.isRunning()):
+                    self._error("A task is running. Try updating again when it finishes.")
+                else:
+                    self._install_stage = stage
+                    if self.close():
+                        return
+                    self._install_stage = None
+            if stage:
+                shutil.rmtree(stage, ignore_errors=True)
+
+        dialog.show()
+        self._in_background(("update-download",), download, downloaded)
 
     def _choose_language(self, code):
         for value, action in self.language_actions.items():
@@ -3066,26 +3219,8 @@ class MainWindow(QMainWindow):
         fit_box = _segmented([self.fit_de76, self.fit_rgb])
         self.fit_de76.setChecked(True)
         self.fit_de76.toggled.connect(self._fit_settings_changed)
-        auto_label = QLabel("Auto mask")
-        auto_label.setToolTip("Look for content the scan has and the reference lacks (balloons, "
-                              "titles, logos) by itself, for every scan")
-        auto_tip = ("Look for content the scan has and the reference lacks (balloons, titles, logos) "
-                    "by itself, for every scan. Off: nothing is detected; alignment and sampling "
-                    "still run")
-        self.auto_mask_check = QPushButton("Compute")     # the "on" side: checked == compute
-        self.auto_mask_off = QPushButton("Skip")
-        self.auto_mask_check.setToolTip(auto_tip)
-        self.auto_mask_off.setToolTip(auto_tip)
-        self.auto_mask_group = QButtonGroup(self)
-        self.auto_mask_group.addButton(self.auto_mask_check)
-        self.auto_mask_group.addButton(self.auto_mask_off)
-        auto_box = _segmented([self.auto_mask_check, self.auto_mask_off])
-        self.auto_mask_check.setChecked(True)
-        self.auto_mask_check.toggled.connect(self._auto_mask_toggled)
-        settings.addWidget(auto_label, 0, 0)
-        settings.addWidget(auto_box, 0, 1)
-        settings.addWidget(fit_label, 1, 0)
-        settings.addWidget(fit_box, 1, 1)
+        settings.addWidget(fit_label, 0, 0)
+        settings.addWidget(fit_box, 0, 1)
         passes_help = ("Global passes for scans with their own LUT: each pass corrects what the "
                        "previous one left. Every further pass gains less, costs a few seconds per "
                        "scan, and fits misalignment and noise in the reference more closely "
@@ -3099,8 +3234,8 @@ class MainWindow(QMainWindow):
         self.passes_box.setValue(engine.DEFAULT_PASSES)
         self.passes_box.setToolTip(passes_help)
         self.passes_box.valueChanged.connect(self._fit_settings_changed)
-        settings.addWidget(passes_label, 2, 0)
-        settings.addWidget(self.passes_box, 2, 1)
+        settings.addWidget(passes_label, 1, 0)
+        settings.addWidget(self.passes_box, 1, 1)
         settings.setColumnStretch(1, 1)
         left_layout.addLayout(settings)
         left_layout.addWidget(_separator())
@@ -3145,6 +3280,7 @@ class MainWindow(QMainWindow):
         self.reference_view.hardness_adjustable = False
         for source, other in ((self.reference_view, self.result_view),
                               (self.result_view, self.reference_view)):
+            source.cursorMoved.connect(other.show_crosshair)
             source.strokeMoved.connect(lambda points, erase, radius, other=other:
                                        self._mirror_stroke(other, points, erase, radius))
         self.reference_view.brushAdjusted.connect(lambda diameter, _: self.exclusion_diameter.setValue(diameter))
@@ -3231,24 +3367,22 @@ class MainWindow(QMainWindow):
         self.mask_mode_include.toggled.connect(self._mask_mode_changed)
         mask_mode_row = QVBoxLayout()
         mask_mode_row.setSpacing(4)
-        self.auto_use_check = QPushButton("Use auto mask")
-        self.auto_use_check.setCheckable(True)
-        self.auto_use_check.setToolTip(
-            "Leave the detected areas out of sampling for this scan only (shown red; erase "
-            "what should be used). Off: this scan ignores them")
-        self.auto_use_check.setChecked(True)
-        self.auto_use_check.toggled.connect(self._auto_use_toggled)
+        self.compute_mask = QPushButton("Auto mask")
+        self.compute_mask.setCheckable(True)
+        self.compute_mask.setToolTip("Toggle the auto mask for this reference. Painted masks are kept.")
+        self.compute_mask.clicked.connect(self._toggle_current_mask)
         self.show_exclusions = QPushButton("Show mask")
         self.show_exclusions.setCheckable(True)
         self.show_exclusions.setChecked(True)
         self.show_exclusions.toggled.connect(self._refresh_exclusion_overlay)
         self.show_points = QPushButton("Show sample points")
         self.show_points.setCheckable(True)
-        self.show_points.setToolTip("Mark the pixels the LUT is fitted on, in both previews")
+        self.show_points.setChecked(True)
+        self.show_points.setToolTip("Show the LUT samples in both previews. Hold Space to hide sample points and masks.")
         self.show_points.toggled.connect(self._refresh_exclusion_overlay)
         mask_mode_row.addWidget(_segmented([self.mask_mode_exclude, self.mask_mode_include]))
         mask_mode_row.addWidget(_segmented([self.show_exclusions, self.show_points]))
-        mask_mode_row.addWidget(_segmented([self.auto_use_check]))
+        mask_mode_row.addWidget(self.compute_mask)
         controls.addLayout(mask_mode_row)
         # Editing is entered by picking a mask tool (and left by picking it again), so the
         # old Edit / Clear buttons are gone; these stay as hidden state carriers.
@@ -3601,7 +3735,8 @@ class MainWindow(QMainWindow):
         scan = self._current_scan()
         was_current = self.project.is_current()
         scan["path"] = valid[0]
-        scan.pop("auto_masked", None)
+        for ref in scan["refs"]:
+            self._reset_auto_mask(ref)
         scan["local_output"] = None
         scan.pop("previous_result_run", None)
         scan["local_dirty"] = bool(scan["layers"])
@@ -3633,7 +3768,7 @@ class MainWindow(QMainWindow):
         self.edit_exclusions.setChecked(False)
         self._alignment_view_inputs.pop(self._exclusion_key(), None)
         scan["local_dirty"] = bool(scan["layers"])
-        scan.pop("auto_masked", None)      # new content to compare: look for differences again
+        self._reset_auto_mask(ref)
         self.project.invalidate()
         self._refresh()
         self.status.setText("Reference replaced. Run Color Match to update the result")
@@ -3658,7 +3793,6 @@ class MainWindow(QMainWindow):
         if valid:
             for path in valid:
                 self.project.add_reference(scan, path, save=False)
-            scan.pop("auto_masked", None)      # a new reference may differ elsewhere: detect again
             self.project.invalidate()
             self._refresh()
             self.status.setText(f"Added {len(valid)} reference(s)")
@@ -3971,9 +4105,6 @@ class MainWindow(QMainWindow):
                 name = Path(other["path"]).name if other["path"] else ""
                 add(modes, tr(f"Use #{number} {name} LUT"), f"follow:{other['id']}")
         menu.addSeparator()
-        redetect = menu.addAction(tr("Regenerate auto mask"))
-        redetect.setEnabled(any(scan["refs"] for scan in scans))
-        redetect.triggered.connect(lambda: self._redetect(scans))
         menu.addAction(tr("Delete")).triggered.connect(self.remove_selected_scans)
         menu.exec(self.scan_list.viewport().mapToGlobal(position))
 
@@ -4186,10 +4317,6 @@ class MainWindow(QMainWindow):
         width, height = engine.validate_image(ref["path"])
         return np.zeros((height, width), np.uint8)  # nothing painted yet
 
-    def _exclusion_pair(self, ref, scan):
-        """What one undo step restores: the reference's mask and the scan's detected layer."""
-        return [("ref", self._exclusion_snapshot(ref)), ("scan", self._exclusion_snapshot(scan))]
-
     @staticmethod
     def _exclusion_snapshot(ref):
         return {key: ref[key] for key in ("exclude_mask", "exclude_mask_digest", "auto_mask",
@@ -4220,15 +4347,15 @@ class MainWindow(QMainWindow):
         width, height = engine.validate_image(scan["path"])
         return np.zeros((height, width), np.uint8)
 
-    def _scan_auto(self, scan):
-        """The detected layer of this scan (scan coordinates), or None."""
-        if not scan.get("auto_mask"):
+    def _scan_auto(self, scan, ref):
+        """The selected reference’s detected layer in scan coordinates."""
+        if not ref.get("auto_mask"):
             return None
-        key = ("auto", str(self.project.directory), scan["auto_mask"],
-               scan.get("auto_mask_digest"), scan["path"])
+        key = ("auto", str(self.project.directory), ref["auto_mask"],
+               ref.get("auto_mask_digest"), scan["path"])
         layer = self._reference_masks.get(key)
         if layer is None:
-            layer = engine.load_scan_mask(self.project.directory, scan, "auto_mask")
+            layer = engine.load_scan_mask(self.project.directory, dict(ref, path=scan["path"]), "auto_mask")
             layer.flags.writeable = False
             self._reference_masks[key] = layer
             while len(self._reference_masks) > 6:
@@ -4245,18 +4372,18 @@ class MainWindow(QMainWindow):
         """Whether the aligned scan preview has a sampling mask (or detected areas) to show."""
         return bool(scan and ref and self._reference_transform is not None
                     and (ref.get("exclude_mask")
-                         or (scan.get("auto_mask") and scan.get("auto_use", True))))
+                         or (ref.get("auto_mask") and ref.get("auto_use", True))))
 
     def _preview_size(self, scan):
         width, height = engine.validate_image(scan["path"])
         scale = min(1.0, 1800 / max(width, height))
         return (max(1, round(width * scale)), max(1, round(height * scale))), (width, height)
 
-    def _auto_preview(self, scan, size):
-        auto = self._scan_auto(scan) if scan.get("auto_use", True) else None
+    def _auto_preview(self, scan, ref, size):
+        auto = self._scan_auto(scan, ref) if ref.get("auto_use", True) else None
         if auto is None:
             return None
-        key = (scan["id"], scan.get("auto_mask_digest"), size)
+        key = (scan["id"], ref.get("auto_mask_digest"), size)
         cached = getattr(self, "_auto_preview_memo", None)
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -4269,15 +4396,15 @@ class MainWindow(QMainWindow):
         """The reference's sampling mask mapped into the scan's coordinates, plus the detected
         areas: red where excluded, green where only that part is used (detected areas cut out)."""
         size, _ = self._preview_size(scan)
-        key = (ref["id"], self._reference_mask_key(ref), ref.get("mask_mode"), scan["id"], scan.get("auto_mask_digest"),
-               scan.get("auto_use", True), None if self._reference_transform is None
+        key = (ref["id"], self._reference_mask_key(ref), ref.get("mask_mode"), scan["id"], ref.get("auto_mask_digest"),
+               ref.get("auto_use", True), None if self._reference_transform is None
                else self._reference_transform.tobytes(), size)
         cached = getattr(self, "_combined_memo", None)
         if cached is not None and cached[0] == key:
             return cached[1]            # both previews, the overlay and the passive layer share it
         painted = self._painted_preview(scan, ref, size)
         include = bool(ref.get("exclude_mask")) and ref.get("mask_mode", "exclude") == "include"
-        auto = self._auto_preview(scan, size)
+        auto = self._auto_preview(scan, ref, size)
         if auto is not None:
             auto = auto & self._footprint_preview(scan, ref, size)     # only this reference's part
             painted = painted & ~auto if include else painted | auto
@@ -4389,7 +4516,7 @@ class MainWindow(QMainWindow):
             self._refresh_exclusion_overlay()
             return
         try:
-            previous = self._exclusion_pair(ref, scan)
+            previous = self._exclusion_snapshot(ref)
             view = self.result_view if side == "scan" else self.reference_view
             radius = radius or view.brush_radius
             before = self._painted_key(ref, self._preview_size(scan)[0])
@@ -4400,7 +4527,7 @@ class MainWindow(QMainWindow):
                 self._remember_reference_mask(ref, changed)
                 if side == "scan" or transform is not None:
                     self._patch_painted(scan, ref, before, points, kind, radius, side)
-            auto = self._scan_auto(scan) if scan.get("auto_use", True) and transform is not None else None
+            auto = self._scan_auto(scan, ref) if ref.get("auto_use", True) and transform is not None else None
             removing = (kind == "erase") != (ref.get("mask_mode", "exclude") == "include")
             if auto is not None and removing:
                 covered = engine.edit_reference_exclusion(
@@ -4409,7 +4536,7 @@ class MainWindow(QMainWindow):
                 if covered[auto > 0].any():
                     trimmed = auto.copy()
                     trimmed[covered] = 0
-                    saved = self.project.set_scan_auto_mask(scan, trimmed) or saved
+                    saved = self.project.set_ref_auto_mask(scan, ref, trimmed) or saved
             if saved:
                 undo, redo = self._exclusion_histories.setdefault(self._exclusion_key(), ([], []))
                 undo.append(previous)
@@ -4426,20 +4553,20 @@ class MainWindow(QMainWindow):
         if not self.project or not self._current_ref() or (self.task and self.task.isRunning()):
             return
         ref, scan = self._current_ref(), self._current_scan()
-        if not (ref.get("exclude_mask") or (scan and scan.get("auto_mask"))):
+        if not (ref.get("exclude_mask") or ref.get("auto_mask")):
             return
         try:
             self.reference_view.cancel_current_action()
             self.result_view.cancel_current_action()
             undo, redo = self._exclusion_histories.setdefault(self._exclusion_key(), ([], []))
-            previous = self._exclusion_pair(ref, scan)
+            previous = self._exclusion_snapshot(ref)
             cleared = False
             if ref.get("exclude_mask"):
                 width, height = engine.validate_image(ref["path"])
                 cleared = self.project.set_reference_exclusion(ref, np.zeros((height, width), np.uint8))
-            if scan and scan.get("auto_mask"):
+            if ref.get("auto_mask"):
                 width, height = engine.validate_image(scan["path"])
-                cleared = self.project.set_scan_auto_mask(scan, np.zeros((height, width), np.uint8)) or cleared
+                cleared = self.project.set_ref_auto_mask(scan, ref, np.zeros((height, width), np.uint8)) or cleared
             if cleared:
                 undo.append(previous)
                 redo.clear()
@@ -4457,24 +4584,22 @@ class MainWindow(QMainWindow):
             return
         ref, scan = self._current_ref(), self._current_scan()
         try:
-            previous = self._exclusion_pair(ref, scan)
+            previous = self._exclusion_snapshot(ref)
             self.reference_view.cancel_current_action()
             self.result_view.cancel_current_action()
-            for side, snapshot in source[-1]:
-                owner = scan if side == "scan" else ref
-                restored = dict(owner)
-                for key in ("exclude_mask", "exclude_mask_digest", "auto_mask", "auto_mask_digest"):
-                    restored.pop(key, None)
-                restored.update(snapshot)
-                if side == "scan":
-                    layer = self._scan_auto(restored)
-                    width, height = engine.validate_image(owner["path"])
-                    self.project.set_scan_auto_mask(owner, layer if layer is not None
-                                                    else np.zeros((height, width), np.uint8))
-                else:
-                    mask = self._reference_mask(restored)
-                    self.project.set_reference_exclusion(owner, mask)
-                    self._remember_reference_mask(owner, mask)
+            restored = dict(ref)
+            for key in self._exclusion_snapshot(ref):
+                restored.pop(key)
+            restored.update(source[-1])
+            mask = self._reference_mask(restored)
+            layer = self._scan_auto(scan, restored)
+            self.project.set_reference_exclusion(ref, mask)
+            self._remember_reference_mask(ref, mask)
+            if layer is None and ref.get("auto_mask"):
+                width, height = engine.validate_image(scan["path"])
+                layer = np.zeros((height, width), np.uint8)
+            if layer is not None:
+                self.project.set_ref_auto_mask(scan, ref, layer)
             source.pop()
             destination.append(previous)
             self._after_exclusion_edit()
@@ -4530,8 +4655,8 @@ class MainWindow(QMainWindow):
         visible = self.show_exclusions.isChecked()
         passive = None
         if self._has_mask_overlay(scan, ref) and not self.edit_exclusions.isChecked():
-            key = (self._reference_mask_key(ref), ref.get("mask_mode"), scan.get("auto_mask_digest"),
-                   scan.get("auto_use", True), self._reference_transform.tobytes())
+            key = (scan["id"], ref["id"], self._reference_mask_key(ref), ref.get("mask_mode"), ref.get("auto_mask_digest"),
+                   ref.get("auto_use", True), self._reference_transform.tobytes())
             if self._passive_cache[0] != key:
                 try:
                     self._passive_cache = (key, self._combined_preview(scan, ref))
@@ -4544,16 +4669,13 @@ class MainWindow(QMainWindow):
         # it keeps showing its own mask.
         self.reference_view.set_passive_mask(None, (255, 100, 70), False)
         if (scan and ref and self._reference_transform is not None
-                and scan.get("auto_mask") and scan.get("auto_use", True)):
+                and ref.get("auto_mask") and ref.get("auto_use", True)):
             try:
                 self.reference_view.show_exclusion_overlay(
                     self._combined_preview(scan, ref), self._mask_overlay_color(ref), visible)
             except Exception:
                 pass
-        blocked = self.auto_use_check.blockSignals(True)
-        self.auto_use_check.setChecked(bool(scan.get("auto_use", True)) if scan else True)
-        self.auto_use_check.blockSignals(blocked)
-        self.auto_use_check.setEnabled(bool(scan and scan["refs"]) and not (self.task and self.task.isRunning()))
+        self._sync_auto_mask_button()
         points = None
         if scan is not None and scan["refs"] and scan["path"] and self.show_points.isChecked():
             try:
@@ -4569,42 +4691,74 @@ class MainWindow(QMainWindow):
         self.reference_view.set_sample_points(
             shape, flat, points is not None and self._reference_transform is not None)
 
-    def _scan_needs_detection(self, scan):
-        return bool(self.project and self.project.data.get("auto_mask", True)
-                    and scan["refs"] and scan["path"] and not scan.get("auto_masked")
-                    and any(ref.get("enabled", True) for ref in scan["refs"]))
+    @staticmethod
+    def _reset_auto_mask(ref):
+        for key in ("auto_mask", "auto_mask_digest", "auto_masked", "auto_use"):
+            ref.pop(key, None)
 
-    def _auto_mask_toggled(self, checked):
-        if self._building or not self.project:
-            return
-        self.project.data["auto_mask"] = bool(checked)
-        self.project.save()
-        if checked:
-            for scan in self.project.data["scans"]:
-                if self._scan_needs_detection(scan):
-                    self._queue_prepare(scan)
+    def _sync_auto_mask_button(self):
+        scan = self._current_scan()
+        idle = not (self.task and self.task.isRunning())
+        ref = self._current_ref()
+        scan_id = self.current_scan_id
+        ref_id = ref["id"] if ref else None
+        active = self._prepare_active.get(scan_id)
+        pending = ref is not None and (
+            (active and active[1] == ref_id and not self._prepare_cancels[scan_id].is_set())
+            or [scan_id, ref_id] in self._prepare_queue)
+        applied = ref and ref.get("auto_mask") and ref.get("auto_use", True)
+        self.compute_mask.setChecked(bool(pending or applied))
+        self.compute_mask.setEnabled(idle and bool(scan and scan["path"] and ref and (
+            pending or applied or ref.get("enabled", True))))
 
-    def _auto_use_toggled(self, checked):
-        scan = self._current_scan() if self.project else None
-        if scan is None or self._building:
+    def _toggle_current_mask(self, enabled):
+        scan, ref = self._current_scan(), self._current_ref()
+        if not scan or not ref:
             return
-        if self.project.set_scan_auto_use(scan, checked):
-            self._after_exclusion_edit(scan, automatic=True)
-            self._queue_prepare_soon(scan)
-            self._refresh_exclusion_overlay()
+        if enabled:
+            self.show_exclusions.setChecked(True)
+            if not ref.get("auto_mask"):
+                self._queue_prepare(scan, detect=ref["id"])
+                self._sync_auto_mask_button()
+                return
+        else:
+            scan_id = scan["id"]
+            self._prepare_queue = [entry for entry in self._prepare_queue
+                                   if entry != [scan_id, ref["id"]]]
+            active = self._prepare_active.get(scan_id)
+            if active and active[1] == ref["id"]:
+                self._prepare_cancels[scan_id].set()
+        try:
+            if ref.get("auto_mask") and self.project.set_ref_auto_use(ref, enabled):
+                self._after_exclusion_edit(scan, automatic=True)
+            self.status.setText("Auto mask enabled" if enabled else "Auto mask disabled")
+            self._queue_prepare(scan)
+        except Exception as exc:
+            self._error(str(exc))
+        finally:
+            self._sync_auto_mask_button()
 
     def _prepare_busy(self):
         return bool(self._prepare_queue or self._prepare_active)
 
     def _queue_prepare(self, scan, detect=None):
-        """Prepare ``scan`` in the background (one scan at a time, never during a run)."""
+        """Align and sample in the background. Only a button click requests detection."""
         if not self.project or not scan or not scan["refs"] or not scan["path"]:
             return
-        detect = self._scan_needs_detection(scan) if detect is None else detect
+        signature = self._safe_prepare_signature(scan)
+        active = self._prepare_active.get(scan["id"])
+        # Refreshing the preview must not interrupt manual detection or restart identical work.
+        if active and not self._prepare_cancels[scan["id"]].is_set():
+            if active[1]:
+                if not detect or detect == active[1]:
+                    return
+            elif not detect and active[0] == signature:
+                return
         if not detect:
+            if any(key == scan["id"] and manual for key, manual in self._prepare_queue):
+                return
             # Same inputs as a set of samples already picked (e.g. a mask edit that was undone,
             # or one that left the mask as it was): nothing to pick again.
-            signature = self._safe_prepare_signature(scan)
             if signature and engine.load_prepared_points(self.project.directory, scan["id"],
                                                          signature) is not None:
                 if scan["id"] in self._prepare_active:
@@ -4621,14 +4775,16 @@ class MainWindow(QMainWindow):
                     self._prepare_cancels[scan["id"]].set()
                 self._prepare_queue = [entry for entry in self._prepare_queue if entry[0] != scan["id"]]
                 return
-        for entry in self._prepare_queue:
-            if entry[0] == scan["id"]:
-                entry[1] = entry[1] or detect
-                break
-        else:
-            self._prepare_queue.append([scan["id"], detect])
-        if scan["id"] in self._prepare_active:
-            self._prepare_cancels[scan["id"]].set()     # its inputs changed: start over
+        # Serialize individual detections on this scan. A normal sampling pass
+        # follows the last detection, using all committed reference masks.
+        if detect:
+            self._prepare_queue = [entry for entry in self._prepare_queue
+                                   if entry != [scan["id"], None]]
+        request = [scan["id"], detect]
+        if request not in self._prepare_queue:
+            self._prepare_queue.append(request)
+        if active and not active[1]:
+            self._prepare_cancels[scan["id"]].set()
         self._prepare_next()
 
     def _effective_basis(self, scan):
@@ -4655,7 +4811,7 @@ class MainWindow(QMainWindow):
         ids, self._prepare_soon = self._prepare_soon, set()
         for scan in self.project.data["scans"]:
             if scan["id"] in ids:
-                self._queue_prepare(scan, False if scan.get("auto_masked") else None)
+                self._queue_prepare(scan)
 
     def _prepare_next(self):
         if not self.project or (self.task and self.task.isRunning()):
@@ -4670,35 +4826,57 @@ class MainWindow(QMainWindow):
             scan = next((item for item in self.project.data["scans"] if item["id"] == scan_id), None)
             if scan is None or not scan["refs"] or not scan["path"]:
                 continue
+            if detect and not any(r["id"] == detect and r.get("enabled", True) for r in scan["refs"]):
+                continue
             try:
-                signature = engine.prepare_signature(self.project, scan)
+                signature = self._prepare_job_signature(scan, detect)
             except OSError:
                 continue
             self._start_prepare(scan, detect, signature)
+        # Detection can enqueue another sampling pass. Keep one continuous
+        # animation until the last worker and the queue are both idle.
+        if self._prepare_busy() and not self._prepare_progress:
+            self._prepare_progress = True
+            self._show_busy_progress()
+        elif self._prepare_progress and not self._prepare_busy():
+            self._prepare_progress = False
+            self._clear_progress()
+
+    def _prepare_job_signature(self, scan, detect):
+        if detect:
+            # Edits on a different reference do not invalidate this detection.
+            scan = dict(scan, refs=[ref for ref in scan["refs"] if ref["id"] == detect])
+        return engine.prepare_signature(self.project, scan)
 
     def _start_prepare(self, scan, detect, signature):
         scan_id = scan["id"]
         snapshot, directory = copy.deepcopy(scan), self.project.directory
+        if detect:
+            snapshot["refs"] = [ref for ref in snapshot["refs"] if ref["id"] == detect]
         cancel = threading.Event()
         self._prepare_cancels[scan_id] = cancel
-        self._prepare_active.add(scan_id)
-        self.status.setText(f"Preparing {Path(scan['path']).name}: aligning, comparing, sampling...")
+        self._prepare_active[scan_id] = (signature, detect)
+        name = Path(scan["path"]).name
+        self.status.setText(f"Computing mask for {name}..." if detect else f"Aligning and sampling {name}...")
 
         def job():
             try:
-                return "ok", engine.prepare_scan(snapshot, directory, cancel, detect, signature)
+                return "ok", engine.prepare_scan(snapshot, directory, cancel, bool(detect), signature)
             except InterruptedError:
                 return "cancelled", None
             except Exception as exc:
                 return "error", str(exc)
 
         def done(outcome):
-            self._prepare_active.discard(scan_id)
+            self._prepare_active.pop(scan_id, None)
             self._prepare_cancels.pop(scan_id, None)
             try:
-                self._prepare_apply(scan_id, detect, signature, directory, outcome)
+                # Cancellation can arrive after the worker finished but before this callback.
+                if not cancel.is_set():
+                    self._prepare_apply(scan_id, detect, signature, directory, outcome)
             finally:
                 self._prepare_next()
+                self._sync_auto_mask_button()
                 self._start_run_if_prepared()
 
         self._in_background(("prepare", scan_id), job, done, self._prepare_pool)
@@ -4711,7 +4889,7 @@ class MainWindow(QMainWindow):
         if scan is None or status == "cancelled":
             return
         try:
-            now = engine.prepare_signature(self.project, scan)
+            now = self._prepare_job_signature(scan, detect)
         except OSError:
             return
         if status == "error":
@@ -4719,7 +4897,7 @@ class MainWindow(QMainWindow):
             self.status.setText(f"Could not prepare {Path(scan['path']).name}: {payload}")
             return
         if now != signature:          # edited while it ran: the result is for other inputs
-            self._queue_prepare(scan, detect)
+            self._queue_prepare(scan)
             return
         if not any(info.get("status") == "aligned" for info in payload["references"].values()):
             self._prepare_failed[scan_id] = now
@@ -4727,28 +4905,31 @@ class MainWindow(QMainWindow):
             self.status.setText(f"Could not prepare {Path(scan['path']).name}: {errors}")
             return
         self._prepare_failed.pop(scan_id, None)
-        basis = self._effective_basis(scan)
-        if basis:
-            self._prepared_basis[scan_id] = (*basis, signature)
         if detect:
-            scan["auto_masked"] = True
+            ref = next((item for item in scan["refs"] if item["id"] == detect), None)
+            if ref is None:
+                return
             try:
-                width, height = engine.validate_image(scan["path"])
-                mismatch = payload["mismatch"]
-                layer = (engine.auto_mask_layer(mismatch, (width, height)) if mismatch is not None
-                         else np.zeros((height, width), np.uint8))
-                if self.project.set_scan_auto_mask(scan, layer):
-                    if scan.get("auto_use", True):
-                        self._after_exclusion_edit(scan, automatic=True)
-                        self.status.setText(
-                            f"Marked content that differs from the reference in {Path(scan['path']).name}; "
-                            "erase what should be used")
-                        self._queue_prepare(scan, False)        # samples without those areas
+                size = engine.validate_image(scan["path"])
+                layer = engine.auto_mask_layer(payload["mismatch"], size)
+                changed = self.project.set_ref_auto_mask(scan, ref, layer)
+                if ref.get("auto_mask"):
+                    changed = self.project.set_ref_auto_use(ref, True) or changed
+                if changed:
+                    self._after_exclusion_edit(scan, automatic=True)
+                if ref.get("auto_mask"):
+                    self.status.setText(
+                        f"Marked content that differs from the reference in {Path(scan['path']).name}; "
+                        "erase what should be used")
                 else:
-                    self.project.save()
+                    self.status.setText("No differences to mask")
             except Exception as exc:
                 self._error(str(exc))
+            self._queue_prepare(scan)
         else:
+            basis = self._effective_basis(scan)
+            if basis:
+                self._prepared_basis[scan_id] = (*basis, signature)
             self.status.setText(f"Prepared {Path(scan['path']).name}")
         if self._current_scan() is scan:
             self._refresh_image()
@@ -4757,12 +4938,6 @@ class MainWindow(QMainWindow):
         if self._run_after_prepare and not self._prepare_busy() and not (self.task and self.task.isRunning()):
             self._run_after_prepare = False
             self.run_match()
-
-    def _redetect(self, scans):
-        for scan in scans:
-            if scan["refs"] and scan["path"]:
-                scan.pop("auto_masked", None)
-                self._queue_prepare(scan, True)
 
     def _refresh_exclusion_overlay_inner(self):
         key = self._exclusion_key()
@@ -4775,7 +4950,7 @@ class MainWindow(QMainWindow):
         scan_now = self._current_scan()
         self.clear_exclusions.setEnabled(enabled and bool(
             ref.get("exclude_mask") or (scan_now and (scan_now.get("exclude_mask")
-                                                      or scan_now.get("auto_mask")))))
+                                                      or ref.get("auto_mask")))))
         self._update_mask_mode_ui()
         for button in self._exclusion_tool_buttons.values():
             button.setEnabled(enabled)
@@ -4811,7 +4986,7 @@ class MainWindow(QMainWindow):
             mask = self._reference_mask(ref) if enabled else None
             scan_now = self._current_scan()
             if not (enabled and self._reference_transform is not None and scan_now
-                    and scan_now.get("auto_mask") and scan_now.get("auto_use", True)):
+                    and ref.get("auto_mask") and ref.get("auto_use", True)):
                 self.reference_view.set_exclusion(mask, self._reference_transform,
                                                   self.show_exclusions.isChecked())
             # (with detected areas the combined overlay is set right after, in one pass)
@@ -4983,8 +5158,6 @@ class MainWindow(QMainWindow):
         metric, passes = engine.fit_settings(self.project.data if self.project else {})
         (self.fit_de76 if metric == "de76" else self.fit_rgb).setChecked(True)
         self.passes_box.setValue(passes)
-        (self.auto_mask_check if (not self.project or self.project.data.get("auto_mask", True))
-         else self.auto_mask_off).setChecked(True)
         self.project_label.setText(self.project.directory.name if self.project else "No project")
         self.project_label.setToolTip(str(self.project.directory) if self.project else "")
         scroll = self.scan_list.verticalScrollBar()
@@ -6474,9 +6647,8 @@ class MainWindow(QMainWindow):
         self.export_button.setEnabled(False)
         self.export_all_button.setEnabled(False)
         self._lock_left(True)
-        self._set_progress_done(False)
-        self.progress_bar.setRange(0, 0)  # busy until the first progress report
-        self.progress_bar.setFormat("")
+        self._prepare_progress = False  # foreground work owns the bar until it finishes
+        self._show_busy_progress()
         if lock_side:
             self.side_panel.setEnabled(False)
         self.menuBar().setEnabled(False)
@@ -6489,6 +6661,11 @@ class MainWindow(QMainWindow):
     def _set_progress_done(self, done):
         """Blue while working, green once finished."""
         self.progress_bar.setStyleSheet(self.PROGRESS_STYLE.format(chunk="#7fd19a" if done else "#8cc4f2"))
+
+    def _show_busy_progress(self):
+        self._set_progress_done(False)
+        self.progress_bar.setFormat("")
+        self.progress_bar.setRange(0, 0)
 
     def _mark_progress_done(self):
         maximum = max(1, self.progress_bar.maximum())
@@ -6514,20 +6691,27 @@ class MainWindow(QMainWindow):
         self.status.setText("Fit settings changed. Run Color Match to apply them")
 
     def _progress(self, value, total, message):
+        self.status.setText(message)
+        if value <= 0 or total <= 0:
+            if self.progress_bar.maximum() != 0:
+                self._show_busy_progress()
+            return
         self.progress_bar.setRange(0, max(1, total))
         self.progress_bar.setValue(value)
         self.progress_bar.setFormat("%p%")
         self._set_progress_done(value >= total > 0)
-        self.status.setText(message)
 
     def _task_failed(self, message):
         self._error(message)
 
-    def _task_cancelled(self):
+    def _clear_progress(self):
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("")
         self._set_progress_done(False)
+
+    def _task_cancelled(self):
+        self._clear_progress()
         self.status.setText("Cancelled; the previous result is unchanged")
 
     def _task_finished(self):
@@ -6535,9 +6719,7 @@ class MainWindow(QMainWindow):
         self.run_button.setEnabled(True)
         self.refine_button.setEnabled(True)
         if self.progress_bar.maximum() == 0:  # stopped (failed) before reporting anything
-            self.progress_bar.setRange(0, 1)
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("")
+            self._clear_progress()
         self.export_button.setEnabled(True)
         self.export_all_button.setEnabled(True)
         self._lock_left(False)
@@ -6576,14 +6758,10 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._error(f"Could not save layer mask: {exc}")
             return
-        pending = [scan for scan in self.project.data["scans"] if self._scan_needs_detection(scan)
-                   and self._prepare_failed.get(scan["id"]) != self._safe_prepare_signature(scan)]
-        if pending or self._prepare_busy():
+        self._flush_prepare_soon()
+        if self._prepare_busy():
             self._run_after_prepare = True
-            for scan in pending:
-                self._queue_prepare(scan)
-            self.status.setText("Preparing scans first (aligning, finding different content); "
-                                "the run starts when they are ready")
+            self.status.setText("Color matching will start when preparation finishes")
             return
         snapshot = copy.deepcopy(self.project.data)
         directory = self.project.directory
@@ -6883,6 +7061,14 @@ class MainWindow(QMainWindow):
             self._error(f"Could not save layer mask: {exc}")
             event.ignore()
             return
+        stage = getattr(self, "_install_stage", None)
+        if stage:
+            try:
+                updater.launch(stage / updater.APP, "--apply-update", str(os.getpid()))
+            except OSError as exc:
+                self._error(tr("Update failed") + "\n" + str(exc))
+                event.ignore()
+                return
         self.result_view.finish_previews()
         self.reference_view.finish_previews()
         self._prefetch_timer.stop()
@@ -6915,6 +7101,13 @@ def main():
     font.setFamilies(["Microsoft YaHei UI", "Microsoft YaHei", font.family()])
     app.setFont(font)
     i18n.set_language(stored_language())
+    try:
+        if updater.handle_restart(sys.argv[1:]):
+            return
+    except Exception as exc:
+        QMessageBox.warning(None, "Updates", tr("Update failed") + "\n" + str(exc))
+        if sys.argv[1:2] == ["--apply-update"]:
+            return
     window = MainWindow()
     window.showMaximized()
     sys.exit(app.exec())

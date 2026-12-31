@@ -24,12 +24,22 @@ jobs:
           python -m pip install -r requirements.txt pyinstaller==6.22.2
 
       - name: Build
+        env:
+          SCM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
         # One folder with ScanColorMatch.exe (window) and ScanColorMatch-cli.exe (console).
         run: pyinstaller --noconfirm --clean ScanColorMatch.spec
 
       - name: Package
         shell: pwsh
         run: |
+          $runtime = "dist/ScanColorMatch/_internal"
+          if (!(Test-Path "$runtime/PySide6/plugins/platforms/qwindows.dll")) {
+            throw "The Windows Qt platform plugin is missing"
+          }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and
+              (Get-Content "$runtime/release-version.txt" -Raw).Trim() -ne $env:GITHUB_REF_NAME) {
+            throw "The packaged version does not match the release tag"
+          }
           $name = "ScanColorMatch-${{ github.ref_name }}-windows-x64.zip"
           Compress-Archive -Path dist/ScanColorMatch -DestinationPath $name
           "ZIP_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append

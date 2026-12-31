@@ -193,7 +193,7 @@ def load_reference_exclusion(directory: Path, ref: dict) -> np.ndarray | None:
     return np.where(mask > 0, 0, 255).astype(np.uint8)
 
 
-def load_scan_exclusion(directory: Path, scan: dict) -> np.ndarray | None:
+def load_scan_exclusion(directory: Path, scan: dict, ref: dict | None = None) -> np.ndarray | None:
     """Effective scan-side exclusion in scan coordinates (white = not used as evidence).
 
     Like the reference's: include mode inverts the painted mask, and an empty painted
@@ -203,7 +203,10 @@ def load_scan_exclusion(directory: Path, scan: dict) -> np.ndarray | None:
     if mask is not None and scan.get("mask_mode", "exclude") == "include":
         mask = np.where(mask > 0, 0, 255).astype(np.uint8)
     # The detected layer (content the reference lacks) is excluded in either mode.
-    auto = load_scan_mask(directory, scan, "auto_mask") if scan.get("auto_use", True) else None
+    owner = ref if ref is not None and "auto_mask" in ref else scan
+    auto = None
+    if owner.get("auto_use", True) and owner.get("auto_mask"):
+        auto = load_scan_mask(directory, dict(owner, path=scan["path"]), "auto_mask")
     if auto is None:
         return mask
     return auto if mask is None else np.maximum(mask, auto)
@@ -488,11 +491,8 @@ def export_aligned_reference(project, scan: dict, ref: dict, directory: Path, na
     return target
 
 
-MISMATCH_FLOOR = 10.0     # ΔE76 a pixel must differ by, after the colour fit, to be called different content
-MISMATCH_SPREAD = 4.0     # ...and this many robust standard deviations above the typical residual
-MISMATCH_VOTE = .5        # share of the voting pixels around that must differ for the area to count
-MISMATCH_MIN_AREA = .0004   # smallest area, as a share of the page, that can be different content
-MISMATCH_EVIDENCE = .15   # ...and the share of the neighbourhood that has to vote at all
+MISMATCH_FLOOR = 10.0
+MISMATCH_SPREAD = 4.0
 
 
 def _delta_e_map(left: np.ndarray, right: np.ndarray) -> np.ndarray:
@@ -501,15 +501,25 @@ def _delta_e_map(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     return np.linalg.norm(first.reshape(-1, 3) - second.reshape(-1, 3), axis=1)
 
 
-def _mismatch_mask(ms, scan, reference, valid, candidate):
-    """Where the scan shows other content than the reference (balloons, titles, logos).
-
-    A colour cast is what the polynomial LUT removes, so fit a trimmed one on the flat
-    pixels and look at what it leaves over: areas that stay far off are not a colour
-    problem and must not teach the LUT. Returns a bool mask, or None if no sane fit.
-    """
+def _mismatch_color_fit(ms, scan, reference, candidate):
+    """Estimate the print/scan colour shift from flat, agreeing samples."""
     rng = np.random.default_rng(7)
     pool = np.flatnonzero(candidate)
+    if len(pool) < 1000:
+        return None
+    # A replaced background can occupy most of the page. Estimate the normal
+    # brightness shift from the better-matching quartile before balancing colours,
+    # otherwise the polynomial can learn the background replacement itself.
+    brightness = cv2.absdiff(cv2.cvtColor(scan, cv2.COLOR_RGB2GRAY),
+                             cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY))
+    difference = brightness.ravel()[pool]
+    lower, upper = np.quantile(difference, [.25, 2 / 3])
+    # Isolated large shifts are also common in printed black ink. Keep those
+    # samples unless the discrepancy affects at least a third of the overlap.
+    if upper > lower + .18:
+        anchors = pool[difference <= lower + .18]
+        if len(anchors) >= 1000:
+            pool = anchors
     # Stratified, so that rare colours (the darks, saturated accents) shape the fit as
     # much as the paper; else they would look "different" just for being fitted badly.
     pool = pool[_stratified_choice(scan.reshape(-1, 3)[pool], 60000, rng)]
@@ -521,42 +531,173 @@ def _mismatch_mask(ms, scan, reference, valid, candidate):
         residual = _delta_e_map(ms.apply_mapping(source, mapping), target)
         median = float(np.median(residual[keep]))
         spread = 1.4826 * float(np.median(np.abs(residual[keep] - median)))
-        threshold = max(median + MISMATCH_SPREAD * spread, MISMATCH_FLOOR)
+        # A poor fit on a partial match must not raise the cutoff indefinitely.
+        threshold = min(2 * MISMATCH_FLOOR, max(median + MISMATCH_SPREAD * spread, MISMATCH_FLOOR))
         keep = residual <= threshold
         if np.count_nonzero(keep) < 1000:
             return None
+    return mapping, threshold
+
+
+def _mismatch_components(mask, min_area, seeds=None):
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    keep = stats[:, cv2.CC_STAT_AREA] >= min_area
+    if seeds is not None:
+        keep &= np.bincount(labels[seeds], minlength=count) > 0
+    keep[0] = False
+    return keep[labels]
+
+
+def _mismatch_envelope_distance(image, other, kernel):
+    """Squared distance outside the colours or contrasts in a small nearby window."""
+    below = cv2.erode(other, kernel) - image
+    above = image - cv2.dilate(other, kernel)
+    excess = np.maximum(np.maximum(below, above), 0)
+    return np.sum(excess * excess, axis=2)
+
+
+def _mismatch_kernel(radius):
+    width = 2 * radius + 1
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
+
+
+def _mismatch_shared_detail(left, right, window, displacement):
+    """Local correlation of signed luminance detail, allowing a small translation."""
+    def average(values):
+        return cv2.blur(values, (window, window))
+
+    left = np.ascontiguousarray(left)
+    right = np.ascontiguousarray(right)
+    mean_left, mean_right = average(left), average(right)
+    var_left = np.maximum(average(left * left) - mean_left ** 2, 0)
+    var_right = np.maximum(average(right * right) - mean_right ** 2, 0)
+    height, width = left.shape
+
+    def padded(array):
+        return cv2.copyMakeBorder(array, displacement, displacement, displacement, displacement,
+                                  cv2.BORDER_REPLICATE)
+
+    def shifted(array, dx, dy):
+        x, y = displacement + dx, displacement + dy
+        return array[y:y + height, x:x + width]
+
+    right, mean_right, var_right = map(padded, (right, mean_right, var_right))
+    shared = np.zeros_like(left, dtype=bool)
+    offsets = tuple(dict.fromkeys((-displacement, -1, 0, 1, displacement)))
+    for dy in offsets:
+        for dx in offsets:
+            mean = shifted(mean_right, dx, dy)
+            variance = shifted(var_right, dx, dy)
+            cov = average(left * shifted(right, dx, dy)) - mean_left * mean
+            energy = var_left * variance
+            # A locally uniform patch does not establish a shared edge.
+            shared |= (cov > 0) & (cov * cov > .74 ** 2 * energy) & (energy > 4.0)
+    return shared
+
+
+def _mismatch_local_agreement(left, right, left_detail, right_detail, inspect, valid, threshold):
+    """Protect detail that agrees after a small, well-supported local shift.
+
+    The homography can align the art while a printed title is a little offset.
+    Check one shift per textured patch, then require agreement at each pixel;
+    a shared patch surrounding a new letter must not protect the letter itself.
+    """
     height, width = valid.shape
-    # Where both images have an edge, a hair of misregistration already looks like a
-    # different colour and says nothing about the content: those pixels do not vote.
-    # A flat scan over a detailed reference (a balloon over the art) or the reverse does.
-    edges = []
-    for image in (scan, reference):
-        strength = ms.gradient_strength(image)
-        edges.append(strength > float(np.quantile(strength[valid], .68)))
-    evidence_mask = valid & ~(edges[0] & edges[1])
-    different = (_delta_e_map(ms.apply_mapping(scan, mapping), reference)
-                 .reshape(height, width) > threshold) & evidence_mask
-    window = max(5, round(max(height, width) / 150)) | 1
-    evidence = cv2.blur(evidence_mask.astype(np.float32), (window, window))
-    votes = cv2.blur(different.astype(np.float32), (window, window))
-    region = (evidence > MISMATCH_EVIDENCE) & (votes > MISMATCH_VOTE * evidence)
-    # Balloons and titles are fat and big; what is left along fine lines (a sharper
-    # reference than the scan) is thin and small.
-    opening = max(4, round(max(height, width) / 200))
-    region = cv2.morphologyEx(region.astype(np.uint8), cv2.MORPH_OPEN,
-                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * opening + 1, 2 * opening + 1)))
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(region, connectivity=8)
-    large = stats[:, cv2.CC_STAT_AREA] >= MISMATCH_MIN_AREA * height * width
-    large[0] = False
-    region = large[labels]
-    radius = max(3, round(max(height, width) / 250))
-    grown = cv2.dilate(region.astype(np.uint8),
-                       cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)))
-    return grown > 0
+    extent = max(height, width)
+    step = max(24, round(extent / 32))
+    margin = step // 3
+    search = max(3, round(extent / 70))
+    left_luma = np.ascontiguousarray(left_detail[:, :, 0])
+    right_luma = np.ascontiguousarray(right_detail[:, :, 0])
+    agreed = np.zeros_like(valid)
+    for y in range(0, height, step):
+        for x in range(0, width, step):
+            y2, x2 = min(y + step, height), min(x + step, width)
+            core = np.s_[y:y2, x:x2]
+            if not inspect[core].any():
+                continue
+            y0, x0 = max(0, y - margin), max(0, x - margin)
+            y3, x3 = min(height, y2 + margin), min(width, x2 + margin)
+            patch = np.s_[y0:y3, x0:x3]
+            template = left_luma[patch]
+            if np.mean(valid[patch]) < .90 or np.std(template) < 1.8:
+                continue
+            top, start = max(0, y0 - search), max(0, x0 - search)
+            offsets = cv2.matchTemplate(
+                right_luma[top:min(height, y3 + search), start:min(width, x3 + search)],
+                template, cv2.TM_CCOEFF_NORMED)
+            _, score, _, (match_x, match_y) = cv2.minMaxLoc(offsets)
+            if score < .75 or score < offsets[y0 - top, x0 - start] + .03:
+                continue
+            dy, dx = match_y + top - y0, match_x + start - x0
+            shifted = np.s_[y + dy:y2 + dy, x + dx:x2 + dx]
+            colour_error = np.sum((left[core] - right[shifted]) ** 2, axis=2)
+            detail_error = np.abs(left_luma[core] - right_luma[shifted])
+            agreed[core] = ((colour_error < (1.5 * threshold) ** 2) &
+                            (detail_error < threshold) & valid[shifted])
+    return agreed
+
+
+def _mismatch_mask(ms, scan, reference, valid, candidate):
+    """Find printed or digital overlays within the aligned overlap."""
+    fit = _mismatch_color_fit(ms, scan, reference, candidate)
+    if fit is None:
+        return None
+    mapping, threshold = fit
+    extent = max(valid.shape)
+    tolerance = max(1, round(extent / 800))
+    nearby = _mismatch_kernel(tolerance)
+    # Only compare neighbourhoods inside the overlap and manual sampling region.
+    interior = cv2.erode(valid.astype(np.uint8), _mismatch_kernel(tolerance + 2)) > 0
+    left = cv2.cvtColor(ms.apply_mapping(scan, mapping), cv2.COLOR_RGB2LAB)
+    right = cv2.cvtColor(reference, cv2.COLOR_RGB2LAB)
+    # Equalize small sharpness differences and tolerate residual displacement after the
+    # homography. A shared hairline usually has a matching colour immediately nearby.
+    left = cv2.GaussianBlur(left, (0, 0), .8)
+    right = cv2.GaussianBlur(right, (0, 0), .8)
+    # Flat print colours can be less saturated even after fitting. Give chroma less
+    # influence here; hue edges from actual overlays still contribute below.
+    broad_weight = np.array([1, .55, .55], dtype=np.float32)
+    left_colour, right_colour = left * broad_weight, right * broad_weight
+    left_distance = _mismatch_envelope_distance(left_colour, right_colour, nearby)
+    right_distance = _mismatch_envelope_distance(right_colour, left_colour, nearby)
+    # A title or thin lettering is local contrast, so it can also be detected when a
+    # majority vote would drop it. Use each side as evidence: extra ink can be on the
+    # scan or on the digital reference. Keep connected strokes with a strong seed.
+    contrast_scale = max(2.5, extent / 340)
+    left_detail = left - cv2.GaussianBlur(left, (0, 0), contrast_scale)
+    right_detail = right - cv2.GaussianBlur(right, (0, 0), contrast_scale)
+    window = max(7, round(extent / 155) | 1)
+    shared = _mismatch_shared_detail(left_detail[:, :, 0], right_detail[:, :, 0],
+                                     window, tolerance)
+    broad_error = np.minimum(left_distance, right_distance)
+    broad = broad_error > threshold ** 2
+    # Light neutral panels and paper can differ below the general colour threshold.
+    # Require nearly white paper on one side and a consistent contrast across an area.
+    paper = (np.maximum(left[:, :, 0], right[:, :, 0]) >= 95)
+    neutral = np.maximum(np.linalg.norm(left[:, :, 1:], axis=2),
+                         np.linalg.norm(right[:, :, 1:], axis=2)) <= 6
+    broad |= paper & neutral & (broad_error > max(6.5, .65 * threshold) ** 2)
+    detail = np.maximum(_mismatch_envelope_distance(left_detail, right_detail, nearby),
+                        _mismatch_envelope_distance(right_detail, left_detail, nearby))
+    colour = np.maximum(left_distance, right_distance)
+    strokes = (detail > max(4.5, .35 * threshold) ** 2) & (colour > (.65 * threshold) ** 2)
+    inspect = (broad | strokes) & interior & ~shared
+    local = _mismatch_local_agreement(left_colour, right_colour, left_detail, right_detail,
+                                       inspect, valid, threshold)
+    inspect &= ~local
+    votes = cv2.blur((broad & inspect).astype(np.float32), (window, window))
+    broad = _mismatch_components((votes >= .55) & interior & ~shared & ~local,
+                                 max(24, .00018 * np.count_nonzero(valid)))
+    strokes &= inspect
+    seeds = strokes & (detail > max(7.5, .48 * threshold) ** 2)
+    strokes = _mismatch_components(strokes, max(5, round(extent / 145)), seeds)
+    grown = cv2.dilate((broad | strokes).astype(np.uint8), _mismatch_kernel(tolerance + 1))
+    return (grown > 0) & valid & ~local
 
 
 def _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
-                  exclude_mask=None, scan_exclude=None, detect=True):
+                  exclude_mask=None, scan_exclude=None, detect=False):
     height, width = scan_rgb.shape[:2]
     scale = min(0.32, 1700.0 / max(height, width))
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
@@ -1362,14 +1503,15 @@ def prepare_signature(project, scan: dict, masks: bool = True) -> str:
     refs = []
     for ref in scan["refs"]:
         entry = {"id": ref["id"], "enabled": ref.get("enabled", True),
-                 "mask": project.exclusion_signature(ref) if masks else None}
+                 "mask": project.exclusion_signature(ref) if masks else None,
+                 "auto": project.ref_auto_signature(ref) if masks else None}
         try:
             entry["align"] = alignment_signature(scan, ref)
         except OSError:
             entry["align"] = None
         refs.append(entry)
     payload = {"path": scan["path"], "mask": project.scan_exclusion_signature(scan) if masks else None,
-               "auto": project.scan_auto_signature(scan) if masks else None, "refs": refs}
+               "refs": refs}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -1391,6 +1533,7 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
     ms = _matcher()
     directory = Path(directory)
     scan_rgb, scan_alpha, _ = load_image(scan["path"])
+    # A previous detection must not hide the differences we want to find again.
     references, points, mismatches, shape, per_ref = {}, [], [], None, {}
     for ref in scan["refs"]:
         _check_cancel(cancel)
@@ -1404,7 +1547,8 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
                 raise ValueError(f"Weak alignment: {inliers}/{matches} inliers")
             work = _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
                                  load_reference_exclusion(directory, ref),
-                                 load_scan_exclusion(directory, scan), detect=detect)
+                                 load_scan_exclusion(directory, scan, None if detect else ref),
+                                 detect=detect)
             del ref_rgb, ref_alpha
             indexes = np.flatnonzero(work["candidate"])
             rng = np.random.default_rng(int(ref["id"][:8], 16))
@@ -1422,7 +1566,8 @@ def prepare_scan(scan: dict, directory: Path, cancel: threading.Event, detect: b
             references[ref["id"]] = {"status": "failed", "error": str(exc)}
     result = {"references": references, "shape": shape,
               "mismatch": np.logical_or.reduce(mismatches) if mismatches else None}
-    if points:
+    # Detection is provisional. Cache points only for the committed mask's signature.
+    if points and not detect:
         path = _prepared_path(directory, scan["id"], signature)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.stem + "-tmp.npz")
@@ -1477,7 +1622,7 @@ def auto_mask_layer(mismatch: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     return np.where(detected, 255, 0).astype(np.uint8)
 
 
-def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None, detect=True):
+def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None):
     """Align references (reusing an unchanged earlier alignment) and save working data."""
     _check_cancel(cancel)
     reference_report = {}
@@ -1510,8 +1655,7 @@ def _align_scan(ms, scan, run_dir, cancel, previous=None, ref_done=None, detect=
                 raise ValueError(f"Weak alignment: {inliers}/{matches} inliers")
             work = _aligned_work(ms, scan_rgb, scan_alpha, ref_rgb, ref_alpha, homography,
                                  load_reference_exclusion(run_dir.parents[2], ref),
-                                 load_scan_exclusion(run_dir.parents[2], scan),
-                                 detect=detect and not scan.get("auto_masked"))
+                                 load_scan_exclusion(run_dir.parents[2], scan, ref))
             del ref_rgb, ref_alpha
             indexes = np.flatnonzero(work["candidate"])
             rng = np.random.default_rng(int(ref["id"][:8], 16))
@@ -1792,8 +1936,7 @@ def _run_project_parallel(data: dict, directory: Path, cancel: threading.Event, 
             counter["done"] += 1
             tracker.set(("align", scan["id"]), .2 + .8 * counter["done"] / enabled,
                         f"Checked a reference of {Path(scan['path']).name}")
-        return _align_scan(ms, scan, run_dir, cancel, previous, ref_done,
-                           detect=bool(data.get("auto_mask", True)))
+        return _align_scan(ms, scan, run_dir, cancel, previous, ref_done)
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scan-align") as pool:
         futures = {pool.submit(memory_gate.run, weights[scan["id"]], align_job, scan): scan
